@@ -1,0 +1,7 @@
+build/
+zig-out/
+.zig-cache/
+*.o
+*.elf
+*.iso
+kernel.elf
