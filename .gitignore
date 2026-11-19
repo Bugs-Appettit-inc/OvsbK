@@ -1,0 +1,7 @@
+/target/
+/build/
+/iso/
+*.o
+*.elf
+*.iso
+*.log
