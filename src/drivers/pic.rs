@@ -5,9 +5,11 @@
 // IRQ8-15), porque os vetores 0..31 sao excecoes da CPU. Sem o remap,
 // IRQ1 (teclado) chegaria como vetor 9 (#MF) e IRQ12 (mouse) como 12 (#SS).
 //
-// Mascaras iniciais: timer (IRQ0) mascarado — a preempcao por timer ainda
-// nao existe (escalonador cooperativo da Fase 3); teclado (IRQ1) e mouse
-// (IRQ12) abertos. O bit de cascata (IRQ2, master) fica sempre aberto.
+// Mascaras iniciais: timer (IRQ0) mascarado ate `pit::init()` +
+// `unmask_timer()` (o PIT vira o relogio: 1000 Hz em IRQ_TICKS);
+// teclado (IRQ1) e mouse (IRQ12) abertos. O bit de cascata (IRQ2,
+// master) fica sempre aberto. Sem preempcao: o handler do timer so
+// conta ticks (o escalonador continua cooperativo).
 //
 // O handler de IRQ (src/kernel/syscall_entry.asm, `irq_common`) chama
 // `irq_dispatch` (em syscall.rs) e ele chama `pic::eoi` ao final.
@@ -55,6 +57,16 @@ pub fn eoi(irq: u8) {
     outb(PIC1_CMD, 0x20);
 }
 
+/// Abre o IRQ0 (timer do PIT): a partir daqui IRQ_TICKS avanca a
+/// 1000 Hz e o relogio (clock_gettime/nanosleep) passa a existir.
+/// Chamar DEPOIS de `pit::init()` programar o divisor. Sem preempcao:
+/// o handler so conta ticks e manda EOI.
+pub fn unmask_timer() {
+    // Master 0xF8 = tudo mascarado exceto IRQ0 (timer), IRQ1 (kbd)
+    // e IRQ2 (cascata); slave mantem so IRQ12 (mouse).
+    outb(PIC1_DATA, 0xF8);
+}
+
 /// Remapa e desmascara so IRQ1 (teclado) e IRQ12 (mouse).
 /// Chamar uma vez, em Ring 0, depois de `idt::init()` ter registrado os
 /// vetores 0x20..0x2F (gates de interrupcao, DPL=0).
@@ -73,7 +85,7 @@ pub fn init() {
     outb(PIC2_DATA, 0x01);
     // Mascaras: master 0xF9 = tudo mascarado exceto IRQ1 (kbd) e IRQ2
     // (cascata); slave 0xEF = tudo mascarado exceto IRQ12 (mouse).
-    // IRQ0 (timer) fica mascarado: sem preempcao ate a Fase 4.5.
+    // IRQ0 (timer) fica mascarado ate `pit::init()` + `unmask_timer()`.
     outb(PIC1_DATA, 0xF9);
     outb(PIC2_DATA, 0xEF);
 }

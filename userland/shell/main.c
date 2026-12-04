@@ -265,6 +265,25 @@ static void run_command(char *line) {
         long r = sys_execve("/bin/phdr-test", argv);
         print("execve /bin/phdr-test falhou\n");
         (void)r;
+    } else if (streq(line, "xinfo")) {
+        // Diagnostico X11: arvore de janelas + WM check (precisa do
+        // x_envp p/ DISPLAY=:0; o default_envp nao tem DISPLAY).
+        char *argv[] = { "/bin/xinfo", NULL };
+        long r = sys_execve_env("/bin/xinfo", argv, x_envp);
+        print("execve /bin/xinfo falhou\n");
+        (void)r;
+    } else if (streq(line, "socktest")) {
+        // Sonda crua do socket do X (sem libX11).
+        char *argv[] = { "/bin/socktest", NULL };
+        long r = sys_execve_env("/bin/socktest", argv, x_envp);
+        print("execve /bin/socktest falhou\n");
+        (void)r;
+    } else if (streq(line, "ptytest")) {
+        // Diagnostico do openpty() do st.
+        char *argv[] = { "/bin/ptytest", NULL };
+        long r = sys_execve("/bin/ptytest", argv);
+        print("execve /bin/ptytest falhou\n");
+        (void)r;
     } else if (streq(line, "x11")) {
         char *argv[] = { "/bin/x11", NULL };
         long r = sys_execve("/bin/x11", argv);
@@ -313,19 +332,82 @@ static void run_command(char *line) {
         print("execve /bin/st falhou\n");
         (void)r;
     } else if (streq(line, "xstart")) {
-        // Desktop X11 completo: Xfbdev + Openbox + st. Usa uma
+        // Desktop X11 completo: Xfbdev + fvwm + st. Usa uma
         // SESSAO intermediaria: o shell forka a sessao; a sessao forka
-        // o X, o openbox e o st (cada um execve) e SAI. X/openbox/st
+        // o X, o fvwm e o st (cada um execve) e SAI. X/fvwm/st
         // ficam orfaos (pai morto). Motivo: um pai user que sobrevive
         // enquanto o X forka o xkbcomp (3 niveis: shell->X->xkbcomp)
         // crasha o pai com EXC vec=6 rip=0x0 (bug do scheduler/
         // context-switch, em investigacao). Com a sessao morta, nao
         // ha pai user sobrevivendo ao fork do xkbcomp. Zumbis orfaos
         // nao sao reapados (debito conhecido).
+        // WM e o fvwm 2.6.9 (2026-12-04): o openbox crasha com EXC
+        // vec=14 rip=0x10048b31 cr2=0xffffffffffffff82 ao gerenciar a
+        // janela do st (e a janela fica vazia apos o reparent); o
+        // fvwm nao usa pango e desvia dessa suspeita. O openbox
+        // continua no initramfs (/bin/openbox, comando `xob`).
         // Enderecos no espaco compartilhado (sem CR3): shell
-        // 0x3000000, Xfbdev ET_EXEC 0x400000, openbox/st static-PIE
-        // em slots 0x10000000+ (ET_DYN). Sem colisao.
-        print("iniciando desktop (X + openbox + st)...\n");
+        // 0x3000000, Xfbdev ET_EXEC 0x400000, fvwm 0x32000000, st
+        // 0x20000000. Sem colisao.
+        print("iniciando desktop (X + fvwm + st)...\n");
+        long spid = sys_fork();
+        if (spid == 0) {
+            long pid = sys_fork();
+            if (pid == 0) {
+                char *argv[] = { "/bin/Xfbdev", "-retro", "-xkbdir", "/usr/share/X11/xkb", "-fp", "/usr/share/fonts/X11/misc", NULL };
+                sys_execve("/bin/Xfbdev", argv);
+                sys_exit(1);
+            }
+            sleep_yield(5000);
+            pid = sys_fork();
+            if (pid == 0) {
+                char *argv[] = { "/bin/fvwm", NULL };
+                sys_execve_env("/bin/fvwm", argv, x_envp);
+                sys_exit(1);
+            }
+            sleep_yield(2000);
+            pid = sys_fork();
+            if (pid == 0) {
+                char *argv[] = { "/bin/st", NULL };
+                sys_execve_env("/bin/st", argv, x_envp);
+                sys_exit(1);
+            }
+            sys_exit(0); // sessao sai; X/fvwm/st ficam orfaos
+        }
+        int status = 0;
+        sys_waitpid(spid, &status);
+        print("desktop iniciado (X + fvwm + st, orfaos)\n");
+    } else if (streq(line, "xst")) {
+        // Isolamento p/ debug do crash do heap do Xfbdev: X + st SEM
+        // o openbox (sem a thread do pango/fontconfig). Se o crash
+        // sumir, o culpado e o openbox/thread; se continuar, e o X
+        // ou o kernel. Mesmo padrao de sessao orfa do xstart.
+        print("iniciando X + st (sem openbox)...\n");
+        long spid = sys_fork();
+        if (spid == 0) {
+            long pid = sys_fork();
+            if (pid == 0) {
+                char *argv[] = { "/bin/Xfbdev", "-retro", "-xkbdir", "/usr/share/X11/xkb", "-fp", "/usr/share/fonts/X11/misc", NULL };
+                sys_execve("/bin/Xfbdev", argv);
+                sys_exit(1);
+            }
+            sleep_yield(5000);
+            pid = sys_fork();
+            if (pid == 0) {
+                char *argv[] = { "/bin/st", NULL };
+                sys_execve_env("/bin/st", argv, x_envp);
+                sys_exit(1);
+            }
+            sys_exit(0);
+        }
+        int status = 0;
+        sys_waitpid(spid, &status);
+        print("X + st iniciados (sem openbox, orfaos)\n");
+    } else if (streq(line, "xob")) {
+        // Isolamento: X + openbox SEM o st. Se o X crashar sem o
+        // st, o corruptor e o openbox sozinho; se nao crashar, o
+        // crash precisa da interacao openbox + CreateWindow do st.
+        print("iniciando X + openbox (sem st)...\n");
         long spid = sys_fork();
         if (spid == 0) {
             long pid = sys_fork();
@@ -341,18 +423,11 @@ static void run_command(char *line) {
                 sys_execve_env("/bin/openbox", argv, x_envp);
                 sys_exit(1);
             }
-            sleep_yield(2000);
-            pid = sys_fork();
-            if (pid == 0) {
-                char *argv[] = { "/bin/st", NULL };
-                sys_execve_env("/bin/st", argv, x_envp);
-                sys_exit(1);
-            }
-            sys_exit(0); // sessao sai; X/openbox/st ficam orfaos
+            sys_exit(0);
         }
         int status = 0;
         sys_waitpid(spid, &status);
-        print("desktop iniciado (X + openbox + st, orfaos)\n");
+        print("X + openbox iniciados (sem st, orfaos)\n");
     } else if (streq(line, "bgbusybox")) {
         // Teste de fork+execve com ELF Linux (BusyBox): filho execve
         // /bin/busybox echo, pai espera e continua. Se o pai crashar

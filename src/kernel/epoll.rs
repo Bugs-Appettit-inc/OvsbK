@@ -222,7 +222,16 @@ pub(crate) fn epoll_wait(
     maxevents: usize,
     timeout_ms: usize,
 ) -> usize {
-    if maxevents == 0 || maxevents > 64 {
+    // maxevents: o teto e o buffer do chamador, nao a tabela de fds
+    // registrados (max 16 entradas por instancia — o loop abaixo nunca
+    // retorna mais do que isso). O Xfbdev passa MAX_EVENTS=256
+    // (os/ospoll.c); o teto antigo de 64 devolvia EINVAL e o
+    // WaitForSomething() do X girava em loop imprimindo
+    // "poll: Invalid argument" e matando o scheduler de fome
+    // (2026-12-04, regressao do desktop). O Linux so rejeita
+    // maxevents <= 0; aqui o teto de 1024 mantem `maxevents * 12`
+    // longe de overflow e o user_range_ok valida o buffer.
+    if maxevents == 0 || maxevents > 1024 {
         return errno(-22);
     }
     if !user_range_ok(events_ptr, maxevents * 12) {

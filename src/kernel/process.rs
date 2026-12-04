@@ -129,6 +129,15 @@ pub const STACK_SIZE: usize = 4096;
 pub struct PCB {
     pub pid: usize,
     pub ppid: usize,
+    /// Thread-group id (getpid): = pid p/ processo normal; p/ thread
+    /// (clone CLONE_THREAD) = pid do lider do grupo. O ORRA tem um so
+    /// espaco de endereco, entao threads sao PCBs que compartilham a
+    /// memoria — o tgid e o que distingue getpid (tgid) de gettid (pid).
+    pub tgid: usize,
+    /// Endereco do child_tidptr (CLONE_CHILD_CLEARTID): no exit da
+    /// thread o kernel escreve 0 aqui (o pthread_join espera via
+    /// futex nesse endereco). 0 = nao e thread / sem cleartid.
+    pub clear_tid: usize,
     pub state: ProcState,
     pub is_user: bool,
     pub regs: Regs,
@@ -320,6 +329,18 @@ pub fn current_pid() -> usize {
     unsafe { CURRENT_PID }
 }
 
+/// Thread-group id do processo atual (getpid). = pid p/ processo
+/// normal; = pid do lider p/ thread (clone CLONE_THREAD).
+pub fn current_tgid() -> usize {
+    unsafe {
+        let pcb = current_pcb();
+        if pcb.is_null() {
+            return CURRENT_PID;
+        }
+        (*pcb).tgid
+    }
+}
+
 /// Define o PID atual (usado antes de `enter_userland`).
 pub fn set_current_pid(pid: usize) {
     unsafe {
@@ -387,6 +408,25 @@ pub unsafe fn fd_alloc(kind: u8, sock: u16) -> Option<usize> {
     None
 }
 
+/// Bit 0 de `FdEntry.spare`: O_NONBLOCK (fcntl F_SETFL / ioctl FIONBIO).
+/// Sem ele o read de socket bloqueia para sempre e o servidor X morre
+/// de fome servindo um so cliente (2026-12-04).
+pub const FD_NONBLOCK: u8 = 1;
+
+/// Marca/desmarca O_NONBLOCK num fd. Retorna false se o fd nao existe.
+pub unsafe fn fd_set_nonblock(fd: usize, on: bool) -> bool {
+    let pcb = current_pcb();
+    if pcb.is_null() || fd >= FD_TABLE_SIZE {
+        return false;
+    }
+    if on {
+        (*pcb).fds[fd].spare |= FD_NONBLOCK;
+    } else {
+        (*pcb).fds[fd].spare &= !FD_NONBLOCK;
+    }
+    true
+}
+
 /// Duplica um fd (dup): copia a entrada para o menor fd livre.
 /// Retorna o fd novo ou None. Endpoints de socket ganham +1 ref.
 pub unsafe fn fd_dup(fd: usize) -> Option<usize> {
@@ -400,6 +440,7 @@ pub unsafe fn fd_dup(fd: usize) -> Option<usize> {
     }
     let new_fd = fd_alloc(entry.kind, entry.sock)?;
     (*pcb).fds[new_fd].off = entry.off;
+    (*pcb).fds[new_fd].spare = entry.spare;
     let k = entry.kind as usize;
     if k == FD_SOCKET || k == FD_PTY_MASTER || k == FD_PTY_SLAVE {
         crate::socket::add_ref(entry.sock as usize);
@@ -508,6 +549,8 @@ pub unsafe fn create_process() -> *mut PCB {
     }
     (*pcb).pid = pid;
     (*pcb).ppid = CURRENT_PID;
+    (*pcb).tgid = pid;
+    (*pcb).clear_tid = 0;
     (*pcb).state = ProcState::Running;
     (*pcb).is_user = false;
     (*pcb).entry = 0;
@@ -723,6 +766,7 @@ pub unsafe fn fork_current(
     }
     (*child).is_user = true;
     (*child).ppid = (*parent).pid;
+    (*child).tgid = (*child).pid; // fork: novo grupo de threads
     (*child).entry = (*parent).entry;
     (*child).entered = false;
     (*child).brk_base = (*parent).brk_base;
@@ -773,6 +817,12 @@ pub unsafe fn fork_current(
     // no read do error-pipe ate o filho dar execve, entao o pai nao
     // destroi o frame antes do filho ler os args. fork()/vfork()
     // sem stack usam a mesma posicao relativa na stack nova (copia).
+    // fork() de verdade (sem stack explicita) vs clone() com stack:
+    // no fork o filho recebe uma COPIA da stack do pai num endereco
+    // novo — os ponteiros de stack herdados nos registradores tem de
+    // ser transladados (ver abaixo). No clone a stack e a passada e
+    // a stack do pai segue valida/compartilhada — nao transladar.
+    let is_fork = child_rsp.is_none();
     let child_rsp = match child_rsp {
         Some(rsp) => rsp,
         None => {
@@ -809,8 +859,129 @@ pub unsafe fn fork_current(
     (*child).regs.rflags = ret_ctx[2];
     (*child).regs.cs = 0x1B;
     (*child).regs.ss = 0x23;
+    // Rebasing de ponteiros de stack no fork() (2026-12-04 — "usuario
+    // e usuario, sistema e sistema"): o filho recebe uma COPIA da
+    // stack do pai num endereco NOVO (um so espaco de endereco, sem
+    // COW), mas os registradores sao herdados verbatim — um
+    // registrador callee-saved com endereco da stack do pai (o GCC
+    // guarda &argv em r12/rbx atraves do fork) continuaria apontando
+    // p/ a stack do PAI. O filho entao le/escreve na stack do pai:
+    // dois processos dividindo um slot de stack (bug real: openbox e
+    // st recebiam o argv do Xfbdev — "-retro" — e morriam com exit 1;
+    // o X crashava no malloc por corrupcao cruzada). Translada todo
+    // registrador que aponta p/ dentro da stack do pai pelo delta
+    // (cbase - pbase); o RSP ja foi transladado acima (child_rsp) e
+    // rax/rip/rflags/cs/ss nao sao ponteiros de stack. So no fork de
+    // verdade: no clone com stack explicita a stack do pai segue
+    // valida e compartilhada (o frame do posix_spawn vive la) e os
+    // ponteiros p/ ela NAO podem ser transladados.
+    // Limitacao conhecida: os RBP salvos DENTRO da copia da stack
+    // (a cadeia de frames) nao sao transladados — so o RBP do
+    // registrador. Programas com frame pointer que retornam por
+    // varios frames apos o fork podem voltar a apontar p/ a stack do
+    // pai; o shell (sem frame pointer, tudo RSP-relativo) nao e
+    // afetado, e o caso do registrador (o observado) esta coberto.
+    if is_fork {
+        let delta = cbase.wrapping_sub(pbase);
+        let stack_end = pbase.wrapping_add(psize);
+        let mut rb = |v: usize| -> usize {
+            if v >= pbase && v < stack_end {
+                v.wrapping_add(delta)
+            } else {
+                v
+            }
+        };
+        (*child).regs.rbp = rb((*child).regs.rbp);
+        (*child).regs.rbx = rb((*child).regs.rbx);
+        (*child).regs.rcx = rb((*child).regs.rcx);
+        (*child).regs.rdx = rb((*child).regs.rdx);
+        (*child).regs.rdi = rb((*child).regs.rdi);
+        (*child).regs.rsi = rb((*child).regs.rsi);
+        (*child).regs.r8 = rb((*child).regs.r8);
+        (*child).regs.r9 = rb((*child).regs.r9);
+        (*child).regs.r10 = rb((*child).regs.r10);
+        (*child).regs.r11 = rb((*child).regs.r11);
+        (*child).regs.r12 = rb((*child).regs.r12);
+        (*child).regs.r13 = rb((*child).regs.r13);
+        (*child).regs.r14 = rb((*child).regs.r14);
+        (*child).regs.r15 = rb((*child).regs.r15);
+    }
     let _ = ctop;
     (*child).pid
+}
+
+/// Cria uma thread real (clone CLONE_VM, ex.: pthread_create do musl).
+/// Reaproveita `fork_current` (o ORRA tem um so espaco de endereco, um
+/// so pml4, entao a memoria ja e compartilhada) e ajusta o que e
+/// especifico de thread:
+/// - TLS: fs_base = `tls` (CLONE_SETTLS), nao o do pai — cada thread
+///   tem seu struct pthread (o escalonador ja reescreve o tid em
+///   FS:0x30 com o pid da thread a cada switch-in).
+/// - tgid = tgid do pai (getpid da thread = pid do lider).
+/// - CLONE_PARENT_SETTID: escreve o tid da thread em *parent_tidptr.
+/// - CLONE_CHILD_CLEARTID: guarda `child_tidptr` p/ o exit zerar
+///   (o pthread_join espera via futex nesse endereco).
+/// - A stack e a passada (a2): o filho do musl retorna da syscall e
+///   o wrapper `__clone` faz pop %rdi (arg) + call *%r9 (fn).
+/// Limitacoes conhecidas: a tabela de fds e COPIADA (nao compartilhada
+/// — CLONE_FILES aproximado; o refcount de socket protege os peers) e
+/// o brk e compartilhado via o lider do grupo (ver do_brk).
+pub unsafe fn fork_thread(
+    frame: &crate::syscall::Frame,
+    ret_ctx: &[usize; 5],
+    child_stack: Option<usize>,
+    tls: usize,
+    parent_tidptr: usize,
+    child_tidptr: usize,
+    flags: usize,
+) -> usize {
+    const CLONE_SETTLS: usize = 0x80000;
+    const CLONE_PARENT_SETTID: usize = 0x100000;
+    const CLONE_CHILD_CLEARTID: usize = 0x200000;
+    let parent = current_pcb();
+    if parent.is_null() || !(*parent).is_user {
+        return 0;
+    }
+    let parent_tgid = (*parent).tgid;
+    let pid = fork_current(frame, ret_ctx, child_stack);
+    if pid == 0 {
+        return 0;
+    }
+    let child = find_pid(pid);
+    if child.is_null() {
+        return 0;
+    }
+    if flags & CLONE_SETTLS != 0 && tls != 0 {
+        // TLS da thread: o musl passa TP_ADJ(new) em `tls`, mas o
+        // valor observado (0x10944770, heap, zerado) NAO e o struct
+        // pthread — o struct de verdade esta no mapa da stack, em
+        // `ptid - 0x30` (tid fica em FS:0x30 no musl x86-64; o struct
+        // tem self/dtv/canary/tid=pid validos la). Sem isso o FS da
+        // thread aponta p/ memoria zerada e o primeiro acesso a
+        // pthread_setspecific faultava (EXC vec=14 cr2=lixo,
+        // 2026-12-04). Derivar de ptid e o caminho robusto aqui.
+        let mut fs = tls;
+        if parent_tidptr != 0 && parent_tidptr >= 0x30 {
+            let cand = parent_tidptr - 0x30;
+            if crate::syscall::user_range_ok(cand, 8) {
+                let self_ptr = unsafe { *(cand as *const usize) };
+                if self_ptr == cand {
+                    fs = cand;
+                }
+            }
+        }
+        (*child).fs_base = fs;
+    }
+    (*child).tgid = parent_tgid;
+    if flags & CLONE_CHILD_CLEARTID != 0 {
+        (*child).clear_tid = child_tidptr;
+    }
+    if flags & CLONE_PARENT_SETTID != 0 && parent_tidptr != 0 {
+        if crate::syscall::user_range_ok(parent_tidptr, 4) {
+            *(parent_tidptr as *mut u32) = pid as u32;
+        }
+    }
+    pid
 }
 
 /// Reap de filho zombie (waitpid): retorna (pid, exit_code) ou None.
@@ -1125,7 +1296,32 @@ pub unsafe fn scheduler() {
         // processo; sem reprogramar aqui, um processo herdaria o TLS
         // do anterior (o musl do BusyBox leria errno/TLS errado).
         crate::compat::linux::star::set_fs_base((*next).fs_base);
+        // Restaura o tid do musl (FS:0x30) a cada switch-in (2026-12-04,
+        // regressao do desktop). Por que: o ORRA tem um unico espaco de
+        // endereco (um so pml4, sem COW); o fork() compartilha o TLS do
+        // pai com o filho, e o filho (musl, caminho pos-fork) zera o
+        // campo tid do proprio TLS — que e o MESMO endereco fisico do
+        // tid do pai (o filho do xkbcomp zerava 0x50001d0, o tid do X).
+        // O pai acordava do waitpid com tid=0 no TLS, e o musl passava
+        // a achar que o recursive mutex input_mutex do X (owner_tid=6)
+        // pertencia a outra thread: pthread_mutex_lock -> EBUSY -> futex
+        // WAIT em loop -> starvation do scheduler -> o desktop nunca
+        // subia. O kernel sabe o pid e o fs_base, entao reescreve o tid
+        // aqui, antes do processo voltar a rodar em userspace. So para
+        // processos com TLS (fs_base != 0); binarios nativos sem TLS nao
+        // sao tocados. O offset 0x30 e o campo tid do struct pthread do
+        // musl (confirmado por disassembly do Xfbdev: __init_tp grava o
+        // retorno de set_tid_address em FS:0x30).
+        if (*next).fs_base != 0 {
+            let tid_addr = (*next).fs_base + 0x30;
+            if crate::syscall::user_range_ok(tid_addr, 4) {
+                unsafe {
+                    *(tid_addr as *mut u32) = (*next).pid as u32;
+                }
+            }
+        }
         if !(*next).entered {
+            // Primeira entrada: iretq (nunca `ret` para codigo user).
             // Primeira entrada: iretq (nunca `ret` para codigo user).
             // O `switch_to_user_first` salva o contexto do processo
             // atual com rip = endereco apos o call (ver abaixo): quando

@@ -412,7 +412,13 @@ pub(crate) fn do_read(fd: usize, buf_addr: usize, count: usize) -> usize {
                 || k == process::FD_PTY_SLAVE =>
             {
                 // Socket e pty: bloqueiam (yield) ate haver dado ou o
-                // peer fechar. O pty reutiliza os endpoints (pty.rs).
+                // peer fechar — EXCETO se o fd esta em O_NONBLOCK
+                // (fcntl F_SETFL / ioctl FIONBIO): ai sem dado retorna
+                // -EAGAIN na hora. Sem isso o servidor X (que poe os
+                // sockets dos clientes em non-blocking) travava no
+                // recvmsg de um cliente ocioso e nunca aceitava o
+                // proximo (st) — 2026-12-04.
+                let nonblock = entry.spare & process::FD_NONBLOCK != 0;
                 loop {
                     let mut tmp = [0u8; 4096];
                     let n = crate::socket::read_from(entry.sock as usize, &mut tmp[..max]);
@@ -424,6 +430,9 @@ pub(crate) fn do_read(fd: usize, buf_addr: usize, count: usize) -> usize {
                     }
                     if !crate::socket::peer_alive(entry.sock as usize) {
                         return 0;
+                    }
+                    if nonblock {
+                        return errno(-11); // EAGAIN
                     }
                     unsafe {
                         process::scheduler();
@@ -622,9 +631,17 @@ pub(crate) fn do_mmap(
     // mmap anonimo (fd = -1): arena anonima.
     if fd == usize::MAX {
         if len == 0 {
-            return 0;
+            return errno(-22); // EINVAL (o Linux rejeita len 0)
         }
-        return crate::anon::alloc(len);
+        let base = crate::anon::alloc(len);
+        if base == 0 {
+            return errno(-12); // ENOMEM — NUNCA devolver 0 como
+            // "sucesso": o musl trataria 0 como mapeamento valido e
+            // usaria o endereco 0 (fisico 0 / dado do kernel) como
+            // memoria do processo (bug real 2026-12-04: arena exausta
+            // -> mmap 0x8b000 do X devolveu 0 -> enframe/hlt).
+        }
+        return base;
     }
     match unsafe { process::fd_get(fd) } {
         Some(entry) if entry.kind as usize == process::FD_FB0 => {
@@ -639,26 +656,43 @@ pub(crate) fn do_mmap(
             // memfd: garante o tamanho e devolve a base (+ offset).
             match crate::anon::memfd_ensure(entry.sock as usize, len + off) {
                 Some(base) => base + off,
-                None => 0,
+                None => errno(-12), // ENOMEM (nunca 0; ver acima)
             }
         }
         Some(entry) if entry.kind as usize == process::FD_FILE => {
             // Arquivo: copia para a arena e devolve o endereco.
+            // Aloca o `len` INTEIRO pedido (nao so o conteudo do
+            // arquivo) e zera o resto: o mmap(2) garante que a regiao
+            // mapeada tem `len` bytes (o que passa do fim do arquivo
+            // e zero). Antes alocava so `n` e quem lia [n, len) lia
+            // a memoria vizinha (heap de outro processo) — o
+            // freetype lia lixo como dado de fonte e corrompia o heap
+            // do Xfbdev (enframe/hlt ao criar a janela do st,
+            // 2026-12-04).
             let idx = entry.sock as usize;
             if idx >= crate::initramfs::FILES.len() {
                 return errno(-9);
             }
             let data = crate::initramfs::FILES[idx].data;
-            if off >= data.len() {
-                return 0;
-            }
-            let n = core::cmp::min(len, data.len() - off);
-            let base = crate::anon::alloc(n);
+            // off alem do EOF: mapeamento zerado de `len` bytes (o
+            // Linux permite; acessar alem do EOF daria SIGBUS — aqui
+            // devolve zeros). Antes retornava 0 ("sucesso" no
+            // endereco 0); e o `data.len() - off` abaixo daria
+            // underflow sem este guarda.
+            let n = if off >= data.len() {
+                0
+            } else {
+                core::cmp::min(len, data.len() - off)
+            };
+            let base = crate::anon::alloc(len);
             if base == 0 {
-                return 0;
+                return errno(-12); // ENOMEM (nunca 0; ver acima)
             }
             unsafe {
                 core::ptr::copy_nonoverlapping(data.as_ptr().add(off), base as *mut u8, n);
+                if len > n {
+                    core::ptr::write_bytes((base as *mut u8).add(n), 0, len - n);
+                }
             }
             let _ = flags;
             base
@@ -683,25 +717,49 @@ pub(crate) fn do_munmap(addr: usize, _len: usize) -> usize {
 /// apos os warnings _FontTransOpen). 16 MB cabem na regiao livre
 /// abaixo dos stacks (0x04000000) e dentro de um slot ET_DYN de 32 MB
 /// p/ os programas atuais — verificado em 2026-12-04.)
+/// Tamanho maximo do heap (brk) por processo, reservado de uma vez na
+/// primeira chamada (ver do_brk). 4 MB: o Xfbdev estourava 1 MB no
+/// InitFonts; 4 MB cabem ~6 heaps na arena anonima de 32 MB junto com
+/// os mmaps (a arena e compartilhada — se anon::alloc falhar, o brk
+/// retorna ENOMEM e o musl usa mmap p/ blocos grandes).
+const BRK_MAX: usize = 4 * 1024 * 1024;
+
 pub(crate) fn do_brk(addr: usize) -> usize {
     unsafe {
-        let pcb = process::current_pcb_pub();
+        let mut pcb = process::current_pcb_pub();
         if pcb.is_null() {
             return errno(-9);
+        }
+        // Threads compartilham o heap do grupo: o brk vive no PCB do
+        // lider (tgid). Sem isso, thread e pai estendiam o brk cada um
+        // no seu PCB e as alocacoes se sobrepunham (o espaco de
+        // endereco e unico — um so pml4).
+        if (*pcb).tgid != (*pcb).pid {
+            let leader = process::find_pid((*pcb).tgid);
+            if !leader.is_null() {
+                pcb = leader;
+            }
         }
         if addr == 0 {
             return (*pcb).brk_end;
         }
         if (*pcb).brk_base == 0 {
-            // Primeira chamada: base = fim dos segmentos (ELF) ou arena.
-            let base = crate::anon::alloc(4096);
+            // Primeira chamada: reserva a regiao INTEIRA do heap
+            // (BRK_MAX) de uma vez. Antes era so 4096 bytes e o heap
+            // podia crescer ate 16 MB, INVADINDO a regiao do proximo
+            // processo (brk_base a 4096 bytes) ou um mmap — o malloc
+            // do Xfbdev corrompia e o `enframe` abortava com `hlt`
+            // (EXC vec=13, 2026-12-04, ao criar a janela do st).
+            // Reservar tudo upfront impede qualquer overlap: o bump
+            // allocator nunca entrega essa faixa a outro uso.
+            let base = crate::anon::alloc(BRK_MAX);
             if base == 0 {
                 return errno(-12); // ENOMEM
             }
             (*pcb).brk_base = base;
             (*pcb).brk_end = base;
         }
-        if addr < (*pcb).brk_base || addr > (*pcb).brk_base + 16 * 1024 * 1024 {
+        if addr < (*pcb).brk_base || addr > (*pcb).brk_base + BRK_MAX {
             return errno(-12);
         }
         (*pcb).brk_end = addr;
@@ -734,6 +792,9 @@ pub(crate) fn do_close(fd: usize) -> usize {
 // (virtio-gpu: TRANSFER+FLUSH; VBE: no-op, a memoria ja e o scanout)
 // e FB_INFO escreve um FbInfo (ver vesa.rs) no ponteiro do userland.
 pub(crate) fn do_ioctl(fd: usize, cmd: usize, arg: usize) -> usize {
+    // Como no do_ioctl_linux: o request e 32 bits; mascara p/ nao
+    // depender de como o userland estende p/ 64 bits.
+    let cmd = cmd as u32 as usize;
     match unsafe { process::fd_get(fd) } {
         Some(entry) if entry.kind as usize == process::FD_FB0 => {
             if cmd == FB_FLUSH {
@@ -900,7 +961,13 @@ pub(crate) fn do_poll(fds_addr: usize, nfds: usize, timeout_ms: usize) -> usize 
         for i in 0..nfds {
             let base = fds_addr + i * 8;
             let fd = unsafe { *(base as *const i32) } as usize;
+            // pollfd: fd@0 (i32), events@4 (i16), revents@6 (i16).
+            let events_req = unsafe { *(base as *const i16).add(2) } as u16;
             let mut revents: i16 = 0;
+            let is_socket = matches!(unsafe { process::fd_get(fd) },
+                Some(e) if e.kind as usize == process::FD_SOCKET
+                    || e.kind as usize == process::FD_PTY_MASTER
+                    || e.kind as usize == process::FD_PTY_SLAVE);
             let is_ready = match unsafe { process::fd_get(fd) } {
                 Some(e)
                     if e.kind as usize == process::FD_SOCKET
@@ -925,8 +992,31 @@ pub(crate) fn do_poll(fds_addr: usize, nfds: usize, timeout_ms: usize) -> usize 
                             || crate::tty::injected_available())
                 }
             };
-            if is_ready {
-                revents = 1; // POLLIN
+            if is_ready && (events_req & 0x1) != 0 {
+                revents |= 1; // POLLIN
+            }
+            if is_socket {
+                let sock = match unsafe { process::fd_get(fd) } {
+                    Some(e) => e.sock as usize,
+                    None => usize::MAX,
+                };
+                // POLLOUT (2026-12-04, bug do desktop): o poll() nunca
+                // reportava escrita — os clientes X (libxcb) pedem
+                // POLLIN|POLLOUT (events=5) apos o connect e o poll
+                // girava para sempre, sem nunca escrever o setup. Um
+                // socket conectado com espaco no buffer do peer e
+                // gravavel (igual ao `w = true` do epoll).
+                if (events_req & 0x4) != 0 && crate::socket::writable(sock) {
+                    revents |= 0x4; // POLLOUT
+                }
+                // Peer morto: erro/hangup (sempre reportado, mesmo sem
+                // ter sido pedido) — sem isso o poll nao retorna quando
+                // o outro lado fecha.
+                if crate::socket::peer_died(sock) {
+                    revents |= 0x8 | 0x10; // POLLERR|POLLHUP
+                }
+            }
+            if revents != 0 {
                 ready += 1;
             }
             unsafe {
@@ -1294,6 +1384,14 @@ pub(crate) fn do_exit(code: usize) -> usize {
     let pcb = unsafe { process::find_pid(pid) };
     if !pcb.is_null() {
         unsafe {
+            // Thread (CLONE_CHILD_CLEARTID): zera o tid no endereco
+            // guardado — o pthread_join do pai espera via futex nesse
+            // endereco (o WAIT faz polling do valor, entao basta zerar).
+            if (*pcb).clear_tid != 0
+                && crate::syscall::user_range_ok((*pcb).clear_tid, 4)
+            {
+                *((*pcb).clear_tid as *mut u32) = 0;
+            }
             // Fecha todos os fds do processo morto (libera endpoints de
             // socket — refcount): sem isso o peer de um pipe nunca via o
             // EOF e o leitor (ex.: popen) bloqueava para sempre.
@@ -1440,6 +1538,16 @@ pub extern "C" fn isr_default(frame: *mut Frame) {
     crate::serial_write_hex(err);
     serial_write_str(" rip=0x");
     crate::serial_write_hex(rip);
+    // Page fault (vec 14): CR2 = endereco linear que falhou. Sem ele
+    // nao da p/ saber se a thread leu heap, stack, TLS ou mmap.
+    if vec == 14 {
+        let cr2: usize;
+        unsafe {
+            core::arch::asm!("mov {}, cr2", out(reg) cr2, options(nomem, nostack, preserves_flags));
+        }
+        serial_write_str(" cr2=0x");
+        crate::serial_write_hex(cr2);
+    }
     // CS/RFLAGS do frame: distinguem falha em Ring 0 (CS=0x08, o kernel
     // pulou p/ lugar errado) de falha em Ring 3 (CS=0x1B/0x2B, o user
     // executou lixo). Sem error code o frame e [RIP,CS,RFLAGS,RSP,SS]

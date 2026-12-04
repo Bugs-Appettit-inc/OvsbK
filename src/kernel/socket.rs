@@ -257,7 +257,31 @@ pub fn read_from(idx: usize, out: &mut [u8]) -> usize {
     n
 }
 
-/// O peer deste endpoint ainda existe (o socket nao foi fechado)?
+/// Ha espaco para escrever neste endpoint (peer vivo e com espaco)?
+/// Usado pelo poll() p/ POLLOUT. Um listener (sem peer) nao e gravavel.
+pub fn writable(idx: usize) -> bool {
+    let eps = ENDPOINTS.lock();
+    if idx >= MAX_ENDPOINTS || !eps[idx].used {
+        return false;
+    }
+    match eps[idx].peer {
+        Some(p) => p < MAX_ENDPOINTS && eps[p].used && eps[p].free_space() > 0,
+        None => false,
+    }
+}
+
+/// O peer deste endpoint morreu (foi destruido)? Um listener (peer
+/// None por natureza) nunca conta como morto.
+pub fn peer_died(idx: usize) -> bool {
+    let eps = ENDPOINTS.lock();
+    if idx >= MAX_ENDPOINTS || !eps[idx].used || eps[idx].listener {
+        return false;
+    }
+    match eps[idx].peer {
+        Some(p) => p >= MAX_ENDPOINTS || !eps[p].used,
+        None => false,
+    }
+}
 pub fn peer_alive(idx: usize) -> bool {
     let eps = ENDPOINTS.lock();
     if idx >= MAX_ENDPOINTS || !eps[idx].used {
