@@ -57,6 +57,9 @@ pub const FD_PTY_SLAVE: usize = 13;
 /// dava EBADF (do_write so aceitava fd 1/2 por numero). Com FD_STD,
 /// o dup herda o kind e o read/write despacham pelo `sock`.
 pub const FD_STD: usize = 14;
+/// /dev/dri/card0 (DRM virgl, Fase 7): `sock` = slot do arquivo DRM.
+/// ioctls: DRM_IOCTL_VIRTGPU_* + VERSION/GET_CAP/GEM_CLOSE.
+pub const FD_DRI: usize = 15;
 
 /// Uma entrada da tabela de FDs (8 bytes).
 /// `kind` = tipo (FD_FB0, FD_SOCKET, ...); `sock` = indice do objeto
@@ -471,6 +474,11 @@ pub unsafe fn fd_close(fd: usize) -> bool {
     }
     if entry.kind as usize == FD_PTY_SLAVE {
         crate::socket::destroy(entry.sock as usize);
+    }
+    // DRM: fechar o card0 destroi o contexto virgl e libera os
+    // recursos 3D do arquivo (Fase 7).
+    if entry.kind as usize == FD_DRI {
+        crate::drm::file_close(entry.sock as usize);
     }
     (*pcb).fds[fd] = FdEntry::none();
     true

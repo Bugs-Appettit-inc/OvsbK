@@ -31,6 +31,7 @@ mod drivers;
 #[path = "../compat/mod.rs"]
 mod compat;
 mod anon;
+mod drm; // Fase 7: DRM minimo (/dev/dri/card0, virgl)
 mod epoll;
 mod idt;
 mod initramfs;
