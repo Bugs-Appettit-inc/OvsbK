@@ -1,0 +1,3 @@
+Ola do initramfs ORRA
+Este arquivo e lido pelo `cat` do BusyBox (Fase 5).
+Kernel Rust puro, userland em Ring 3, tudo via syscalls.
