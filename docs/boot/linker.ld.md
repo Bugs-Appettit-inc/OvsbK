@@ -17,7 +17,7 @@
 - `.paging`: tabelas de paginação (pml4, pdp, pd) do `boot.asm`.
 - `.eh_frame*`: frames de exceção (declarados para não virarem órfãs entre `.paging` e `.bss`).
 - `.bss` (NOLOAD) entre `__bss_start` e `__bss_end`: stack do bootstrap e estáticas Rust.
-- `__heap_start`/`__heap_end`: símbolos de compatibilidade (heap futuro).
+- `__heap_start`/`__heap_end`: delimitam o heap de 1 MB usado pelo alocador free-list (Fase 2, `memory.rs`).
 - `/DISCARD/`: `.comment`, `.note.*`.
 
 ## 🔗 Interligações

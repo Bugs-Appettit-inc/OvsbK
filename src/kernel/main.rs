@@ -10,6 +10,10 @@
 
 #![no_std]
 #![no_main]
+// dead_code liberado no crate: estes modulos expoem a API do kernel
+// (constantes de FD, helpers de teclado, estados de processo) que as
+// Fases 4-5 usam — o Redondo tem os mesmos itens, usados nas fases seguintes.
+#![allow(dead_code)]
 
 extern crate alloc;
 
@@ -19,6 +23,26 @@ use core::panic::PanicInfo;
 mod memory;
 mod mouse;
 mod paging;
+
+#[path = "../drivers/mod.rs"]
+mod drivers;
+
+// Fase 3: processos, IDT/TSS, syscalls, teclado, teste Ring 3.
+#[path = "../compat/mod.rs"]
+mod compat;
+mod anon;
+mod epoll;
+mod idt;
+mod initramfs;
+mod keyboard;
+mod process;
+mod pty;
+mod socket;
+mod syscall;
+mod tss;
+mod tty;
+mod tmpfs;
+mod user_test;
 
 use alloc::boxed::Box;
 
@@ -75,7 +99,7 @@ fn serial_write_byte(byte: u8) {
 }
 
 /// Escreve uma string no COM1, convertendo `\n` em `\r\n`.
-fn serial_write_str(s: &str) {
+pub(crate) fn serial_write_str(s: &str) {
     for byte in s.bytes() {
         if byte == b'\n' {
             serial_write_byte(b'\r');
@@ -104,7 +128,7 @@ fn serial_write_hex(mut value: usize) {
 }
 
 /// Escreve um `usize` em decimal (sem alocar), para logs de estado.
-fn serial_write_num(mut value: usize) {
+pub(crate) fn serial_write_num(mut value: usize) {
     let mut buf = [0u8; 20];
     let mut i = buf.len();
     loop {
@@ -144,7 +168,7 @@ pub extern "C" fn serial_putchar(c: u8) {
 /// - `magic`: magic do GRUB (esperado `0x36d76289`);
 /// - `mb_info`: endereco fisico da tag-list Multiboot2.
 #[no_mangle]
-pub extern "C" fn kmain(_magic: u32, _mb_info: u32) -> ! {
+pub extern "C" fn kmain(_magic: u32, mb_info: u32) -> ! {
     serial_init();
     serial_write_str("Hello World - OvsbOS ORRA (Rust kernel)\n");
 
@@ -174,12 +198,120 @@ pub extern "C" fn kmain(_magic: u32, _mb_info: u32) -> ! {
     // ── Fase 2 (lógica pura): decodificador de pacotes PS/2 do mouse ──
     mouse::MOUSE.selftest();
 
-    // -------------------------------
-    // Idle: CPU em espera eterna.
-    // -------------------------------
+    // ── Fase 3: processos, TSS, IDT, syscalls (nativo + Linux) ──
+    unsafe {
+        process::process_init();
+
+        // Threads do kernel (PID 1 init, PID 2 child) — marcam I1/C2 no serial.
+        let init_p = process::create_process();
+        if init_p.is_null() {
+            panic!("sem PCB p/ init");
+        }
+        (*init_p).regs.rip = init_thread as *const () as usize;
+        core::ptr::copy_nonoverlapping(
+            b"init".as_ptr(),
+            core::ptr::addr_of_mut!((*init_p).name).cast::<u8>(),
+            4,
+        );
+        process::set_current_pid((*init_p).pid);
+
+        let child_p = process::create_process();
+        if child_p.is_null() {
+            panic!("sem PCB p/ child");
+        }
+        (*child_p).regs.rip = child_thread as *const () as usize;
+        core::ptr::copy_nonoverlapping(
+            b"child".as_ptr(),
+            core::ptr::addr_of_mut!((*child_p).name).cast::<u8>(),
+            5,
+        );
+
+        tss::init();
+        idt::init();
+        compat::linux::star::init();
+        keyboard::keyboard_init();
+        serial_write_str("Fase 3 - IDT/TSS/syscall OK\n");
+
+        // ── Fase 4: drivers — PIC/IRQ, mouse PS/2, virtio-gpu/VESA ──
+        drivers::pic::init();
+        let mouse_ok = drivers::ps2_mouse::mouse_init();
+        serial_write_str("Fase 4 - mouse PS/2: ");
+        serial_write_str(if mouse_ok { "OK" } else { "ausente" });
+        serial_write_str("\n");
+        let vesa_rc = drivers::vesa::init(mb_info as usize);
+        serial_write_str("Fase 4 - framebuffer: ");
+        serial_write_str(if vesa_rc == 0 { "OK" } else { "FALHA" });
+        serial_write_str("\n");
+        if vesa_rc == 0 {
+            drivers::vesa::draw_test_pattern();
+            serial_write_str("Fase 4 - fb test pattern OK\n");
+        }
+
+        // Processo de teste em Ring 3 (write + EFAULT + yield + syscall Linux + exit).
+        let test_p =
+            process::create_user_process(user_test::user_test_entry as *const () as usize, "user_test");
+        if test_p.is_null() {
+            panic!("sem PCB p/ user_test");
+        }
+        // ── Fase 5: shell ELF do initramfs, como processo user separado ──
+        // O user_test roda primeiro; quando sair, o escalonador chega ao
+        // shell (round-robin: init, child, user_test, shell).
+        let shell_pid = compat::linux::elf::spawn_elf("/bin/shell", &[b"/bin/shell"]);
+        serial_write_str("Fase 5 - shell ELF: ");
+        if shell_pid != 0 {
+            serial_write_str("OK pid=");
+            serial_write_num(shell_pid);
+            serial_write_str("\n");
+        } else {
+            serial_write_str("FALHA (initramfs/ELF)\n");
+        }
+        process::set_current_pid((*test_p).pid);
+        // Watchpoint de hardware (debug do crash xstart 2026-12-04):
+        // vigia a base da stack de kernel do pid 5 (sessao, 3a fatia
+        // de 8 KB da arena 0x07000000) — o corruptor zerou a stack
+        // inteira dela e a #DB vai revelar o RIP do escritor.
+        process::arm_watchpoint(0x0700_4000);
+        process::enter_userland(test_p);
+    }
+}
+
+/// Thread "init" (PID 1): cede a CPU e faz poll do teclado/mouse.
+/// Os prints de heartbeat ("I1"/"C2" + contador) foram removidos em
+/// 2026-12-03: giravam a cada 100 mil iteracoes e inundavam o serial
+/// (311 mil linhas num teste do BusyBox), escondendo a saida util.
+/// O contador continua como throttle do scheduler/poll (a cada 100k).
+fn init_thread() -> ! {
+    let mut i: u64 = 0;
     loop {
-        unsafe {
-            asm!("cli; hlt", options(nomem, nostack, preserves_flags));
+        i += 1;
+        if i % 100_000 == 0 {
+            unsafe {
+                process::scheduler();
+            }
+            keyboard::keyboard_poll();
+            drivers::ps2_mouse::poll_hw();
+            // Flush do display REMOVIDO daqui (2026-12-04): o flush
+            // periodico do init_thread nao atualiza o display (screendump
+            // parado na Fase 4 mesmo com o fb contendo o stipple e os
+            // comandos completando); o flush voltou para o tick_hook
+            // (contexto da syscall, que funcionava em 02:27), com
+            // try_lock em scanout_flush contra a concorrencia.
+        }
+    }
+}
+
+/// Thread "child" (PID 2): cede a CPU e faz poll do teclado/mouse.
+/// (Heartbeat "C2" removido pelo mesmo motivo do init_thread.)
+fn child_thread() -> ! {
+    let mut i: u64 = 0;
+    loop {
+        i += 1;
+        if i % 100_000 == 0 {
+            unsafe {
+                process::scheduler();
+            }
+            keyboard::keyboard_poll();
+            drivers::ps2_mouse::poll_hw();
         }
     }
 }
@@ -190,8 +322,21 @@ fn panic(info: &PanicInfo) -> ! {
     serial_write_str("\n[PANIC] ");
     if let Some(location) = info.location() {
         serial_write_str(location.file());
-        serial_write_str("\n");
+        serial_write_str(":");
+        serial_write_num(location.line() as usize);
+        serial_write_str(" ");
     }
+    // Mensagem do panic (ex.: "index out of bounds: the len is 16 but the index is 16").
+    // Escrita byte a byte via Display, sem allocacao.
+    struct W;
+    impl core::fmt::Write for W {
+        fn write_str(&mut self, s: &str) -> core::fmt::Result {
+            serial_write_str(s);
+            Ok(())
+        }
+    }
+    let _ = core::fmt::write(&mut W, format_args!("{}", info.message()));
+    serial_write_str("\n");
     loop {
         unsafe {
             asm!("cli; hlt", options(nomem, nostack, preserves_flags));

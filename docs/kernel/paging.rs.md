@@ -40,3 +40,7 @@
   dinâmica de novias tabelas ainda não está implementada.
 - As entradas e flags são `u64` puros (sem crate de hardware) para manter o
   kernel livre de dependências extras.
+
+## Fase 4 — mapeamento alem de 1 GB
+- `map_2mb_range(va, len)`: mapeia paginas de 2 MB com VA==PA, usando a tabela extra `PD_HIGH` (PDP indice 3, ex.: fb VBE em 0xE0000000). So um bloco de 1 GB alem do primeiro e suportado.
+- `map_mmio_window(phys) -> va`: janela MMIO do Redondo — entradas 510/511 da PD, VA 0x3FC00000 (virtio-gpu BAR em 0xFE000000).

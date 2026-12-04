@@ -1,0 +1,507 @@
+# OvsbOS ORRA — Progresso (parte por parte)
+
+> Atualizado a cada marco concluído, a pedido do Mateus (2026-12-03):
+> avisar quando cada parte terminar, com as novidades.
+> Fonte da verdade do projeto: `Reboot.md` (§8 = compatibilidade Linux).
+
+**Última atualização:** 2026-12-04 01:46 -03 (America/Belem)
+
+> **Ambiente (2026-12-04 ~00:20):** a VM reiniciou e os pacotes apt efêmeros sumiram (`qemu-system-x86`, `grub-pc-bin`, `nasm`). Só sobreviveram os arquivos em `~` (cargo/rustc, o projeto, o toolchain musl em `/tmp/musl-cc`). Aguardando o replay do sistema liberar o apt para reinstalar. Lição: pacotes apt são efêmeros — reinstalar no mesmo comando que o uso, como já documentado para o proxy.
+
+---
+
+## ✅ 1. Teste do boot via GRUB — CONCLUÍDO (2026-12-03 17:19)
+
+**O que foi feito:** validação estática do ELF + boot real no QEMU via
+ISO GRUB (Multiboot2), com saída serial capturada.
+
+**Resultado: BOOT FUNCIONA.** Saída serial do QEMU (`build/serial-boot.log`):
+```
+BKHello World - OvsbOS ORRA (Rust kernel)
+Fase 2 - paginas: OK, heap mapeado: OK
+Fase 2 OK - heap OK (Box::new(42) @ 0x800e018)
+Mouse: pacote1 x=650 y=395 esq=1
+Mouse: overflow=1 count=1 x=650
+Mouse: sem-sync x=640 y=400
+Mouse: raw=09 present=1
+```
+
+**Dois bugs reais encontrados e corrigidos no caminho:**
+1. **`src/boot/boot.asm` — markers `B`/`K` nunca saíam:** o código era
+   `mov edi, 'B'; call serial_putchar` — em NASM o `;` é comentário, então
+   o `call` era descartado em silêncio (o `boot.o` nem referenciava
+   `serial_putchar`). Corrigido separando em linhas próprias; os markers
+   `BK` agora aparecem no serial. Provável causa do "boot não estava legal".
+2. **ISO não-bootável — faltava `grub-pc-bin`:** o `grub-mkrescue` gerou
+   uma ISO de 423 KB sem imagem de boot El Torito (só `grub2-common`
+   instalado). O SeaBIOS falhava com `Boot failed: Could not read from
+   CDROM (code 0004)` e caía no iPXE. Instalado `grub-pc-bin`, a ISO
+   passou a 5,1 MB com El Torito + módulos i386-pc e o GRUB bootou.
+   (O Makefile continua pedindo só `grub2-common` — anotado para corrigir.)
+
+**Validação estática (antes do QEMU):** header Multiboot2 no offset 0x1000,
+magic `0xE85250D6`, checksum `0x17ADAEFA`, soma mod 2³² = 0, tag fb
+1280x800x32 flags=1, entry `_start` 0x08001000, seções na ordem do
+`linker.ld`, símbolos `kmain`/`__bss_start`/`__heap_start` presentes.
+`qemu-system-x86_64` 8.2.2, `grub-mkrescue` 2.12, ISO `build/ovsbos-orra.iso`.
+Comando: `qemu-system-x86_64 -cdrom build/ovsbos-orra.iso -serial stdio
+-m 256 -display none` (o `make run` usa GTK e falha sem display — usar
+`-display none` neste ambiente).
+
+**O que vem a seguir:** Fase 3 (abaixo).
+
+---
+
+## ✅ 2. Fases 1–2 — VALIDADAS (2026-12-03)
+
+- **Fase 1** (boot + `kmain` Hello World no serial): validada no QEMU
+  acima (linha `Hello World - OvsbOS ORRA (Rust kernel)`).
+- **Fase 2** (heap free-list com coalescência + verificação da paginação):
+  validada no QEMU (`paginas: OK, heap mapeado: OK`, `heap OK
+  (Box::new(42) @ 0x800e018)`) e em host: harness
+  `~/workspace/ovsbk-orra-host-tests/` com **22/22 testes passando**
+  (heap, mouse decoder, predicados de paging).
+- **Mouse (lógica pura):** selftest no QEMU com os mesmos valores do
+  harness (`x=650 y=395`, `overflow=1`, `sem-sync x=640 y=400`).
+
+---
+
+## ✅ 3. Fase 3 — IDT / TSS / syscall — CONCLUÍDA (2026-12-03 17:35)
+
+**Critério de pronto (Reboot.md §6):** rodar no QEMU e a syscall de teste
+(print no serial) funcionar; validar todos os ponteiros do userland
+(`EFAULT`, nunca Page Fault). **Atendido.**
+
+**O que foi implementado:**
+- `src/kernel/syscall_entry.asm` (NASM): stubs 0–31 + `int 0x80`,
+  `isr_common`/`isr_common_err` com o **alinhamento de pilha corrigido**
+  (`and rsp, -16` antes do call — o Redondo ficava 8 mod 16 no call e
+  podia dar #GP em `movaps` no Rust), e `linux_syscall_entry` (entrada
+  da instrução `syscall`, traduz ABI Linux r10 → System V rcx).
+- `src/kernel/idt.rs`, `tss.rs` (TSS em 0x30 — a GDT ganhou um code3
+  duplicado em 0x28 para o SYSRET), `process.rs` (PCB + round-robin +
+  `create_user_process` com frame `iretq`), `syscall.rs` (tabela nativa
+  1–11, 15, 17), `keyboard.rs` (tabelas verificadas byte a byte contra o
+  Zig: 122 valores + 6 zeros), `user_test.rs` (teste em Ring 3),
+  `src/compat/linux/star.rs` (STAR/LSTAR + tradutor Linux→nativo),
+  `src/kernel/context_switch.asm` (push+ret, limpa IF).
+- `build.rs` monta os 3 arquivos ASM; `boot.asm` ganhou o segmento
+  duplicado em 0x28 e o comentário "kmain (Zig)" virou "(Rust)".
+- Docs de cada arquivo em `docs/` (template §4) + `Reboot.md` §6/§7
+  atualizados. Build limpo, zero warnings (`cargo build --release`).
+
+**Testado no QEMU** (`build/serial-fase3.log`, 15 s):
+```
+Fase 3 - IDT/TSS/syscall OK
+Fase 3 - syscall write OK
+Fase 3 - EFAULT OK (buf=1 -> -14)
+Fase 3 - linux syscall OK
+exit pid=3 code=0 found
+```
+Depois, as threads I1/C2 alternam em round-robin para sempre (15.777
+linhas I1 + 15.779 C2). O `yield` do teste trocou para o child (C2)
+entre o EFAULT e o `syscall` Linux — o escalonador funciona nos dois
+sentidos (Ring 3 → kernel → thread e volta). Validação de ponteiros
+reforçada em relação ao Redondo: `user_range_ok` checa o fim do
+intervalo (`checked_add` + limite de 1 GB), não só `buf < 4096`.
+
+**O que vem a seguir:** Fase 4 (drivers: mouse PS/2 com I/O de porta,
+virtio-gpu/VESA → `/dev/fb0`), depois o shell (Fase 5).
+
+---
+
+## ✅ 4. Drivers (Fase 4) — CONCLUÍDA (2026-12-03 17:45)
+
+**Critério de pronto (Reboot.md §6):** drivers mouse PS/2 e virtio-gpu/VESA
+em `src/drivers/*.rs`, desbloqueando `mmap`/`ioctl(FB_FLUSH)` de `/dev/fb0`.
+**Atendido, nos dois caminhos de vídeo.**
+
+**O que foi implementado:**
+- `src/drivers/pic.rs` — PIC 8259 remapeado (0x20/0x28), EOI, despacho de
+  IRQ. O handler só marca flags/contadores atômicos (nunca locks/serial);
+  quem drena o hardware é o polling em contexto de thread.
+- `src/drivers/ps2_mouse.rs` — I/O do i8042 (porte de `mouse.zig`):
+  0xA8, config | 0x02, reset 0xFF (ACK+0xAA+ID), 0xF6, 0xF4, `poll_hw()`.
+- `src/drivers/pci.rs` — config PCI via 0xCF8/0xCFC, `find`, BARs.
+- `src/drivers/virtio_gpu.rs` — porte de `virtio_gpu.c` (859 linhas):
+  transporte moderno, 2 virtqueues, recurso 2D 1280x800, SET_SCANOUT,
+  cursor de hardware 64x64, `scanout_flush` (TRANSFER+FLUSH).
+- `src/drivers/vesa.rs` — `/dev/fb0` unificado: virtio-gpu (preferido),
+  tag VBE do Multiboot2, ou Bochs DISPI (0x01CE/0x01CF, 1024x768x32,
+  LFB na BAR0 da VGA). `mmap`/`flush`/`FB_INFO` (ioctl 0x4600).
+- `src/kernel/paging.rs` — `map_2mb_range` (PD_HIGH, PDP idx 3, p/ fb
+  acima de 1 GB) e `map_mmio_window` (janela 0x3FC00000, p/ BAR virtio).
+- `idt.rs`/`syscall_entry.asm` — vetores 0x20/0x21/0x2C como interrupt
+  gates + stubs `isr_irq_*`/`irq_common`; `process.rs`/`context_switch.asm`
+  passam a preservar IF=1 (RFLAGS 0x202).
+- `syscall.rs` — `do_mmap` de fb0 devolve `vesa::mmap`; `do_ioctl`:
+  `FB_FLUSH` chama `vesa::flush()`, `FB_INFO` escreve `FbInfo`.
+- `Makefile` — `grub.cfg` com `gfxterm`/`gfxmode=1024x768x32` e a regra
+  do kernel passa a depender dos `.asm` (antes, mudar `boot.asm` não
+  reconstruía o kernel).
+
+**Testado no QEMU** (`tests/qemu-test.py`, QMP; `build/serial-fase4.log`,
+`build/screen-fase4.png` 1280x800, `build/screen-vbe.png` 1024x768):
+- Com `-vga virtio`: `[VG] display 1280x800`, `cursor HW ok`,
+  `[VESA] fb virtio-gpu 1280x800`, `Fase 4 - fb test pattern OK`;
+  screendump com as barras + retângulo branco central.
+- Sem virtio: `[VG] no device`, tag VBE do GRUB é de texto (0xb8000,
+  80x25 — o GRUB entrega texto mesmo com gfxterm; 1280x800 nem é modo
+  VBE padrão do QEMU), fallback DISPI funciona: `[VESA] fb Bochs DISPI
+  1024x768 addr=0xfd000000`, screendump 1024x768 com o padrão.
+- Teclado: `sendkey abc` → `IRQ kbd=6` (press+release por tecla).
+- Mouse: `mouse_move 100 50` (HMP, 2x) → `IRQ mouse=7`, posição
+  640,400 → 840,500. (Com `-display none` o QEMU descarta o mouse:
+  testar movimento exige `-display vnc=:1`.)
+- Build limpo, zero warnings (`cargo build --release`).
+
+**O que vem a seguir:** Fase 5 (shell em Ring 3 via carregador ELF).
+
+## ✅ 5. Userland shell + BusyBox (Fase 5) — CONCLUÍDA (2026-12-03 23:12)
+
+Shell `ovsb` em Ring 3 (ELF estático, `userland/shell/main.c`, pid=4,
+prompt `ovsb# `) + **BusyBox 1.35.0 musl estático** como ELF Linux
+(`userland/busybox/busybox`, 1.131.168 bytes, entry 0x4038b1), embutido
+no initramfs como `/bin/busybox` com 53 symlinks de applets
+(`src/kernel/initramfs.rs`, tabela `LINKS`).
+
+**Validado no QEMU em 2026-12-03 23:12** (`build/serial-bb-full.log`,
+7.081 bytes, sem EXC, ISO 6.461.440 bytes, build limpo, zero warnings):
+- `busybox` (sem args) → imprime o usage (banner + lista de applets),
+  exit 0.
+- `busybox echo hello busybox` → `hello busybox`, exit 0.
+- `busybox ls /` → `bin dev etc hello.txt proc`, exit 0.
+- `busybox ls /bin` → 58 entradas (53 symlinks + 5 arquivos), exit 0.
+- `busybox cat /hello.txt` → conteúdo do initramfs, exit 0.
+- `busybox pwd` → `/`, exit 0.
+- `busybox uname -a` → `Linux ovsbos 6.6.0-orra #1 ORRA SMP x86_64
+  GNU/Linux`, exit 0.
+- `busybox sh -c /bin/ls` → lista o root, exit 0.
+- `busybox sh -c /bin/echo` → linha vazia, exit 0.
+- `busybox sh -c pwd` → `/`, exit 0.
+
+**Três bugs reais encontrados e corrigidos nesta sessão:**
+1. **`sysretl` (32-bit) em vez de `sysretq` (64-bit)** no stub Linux
+   (`src/kernel/syscall_entry.asm`): o NASM monta `sysret` como `0f 07`
+   (32-bit); o retorno caía em modo compatibilidade e o userland
+   decodificava lixo (`EXC vec=14 rip=0x1` no BusyBox, `rip=0x400ff82`
+   no linux-hello). Corrigido com `db 0x48, 0x0f, 0x07` nos dois
+   retornos do stub. Validado: `linux-hello` (dois writes + exit_group)
+   e `linux-tls-test` (`arch_prctl SET_FS` + `set_tid_address`) OK.
+2. **Stub Linux não restaurava os registradores do usuário antes do
+   `sysret`** (`.Lnoexec`): o dispatcher sobrescrevia os caller-saved
+   (`rdi/rsi/rdx/r8/r9/r10`); o `ls` guardava o fd num deles, o `mmap`
+   o zerava e o `getdents64(0)` dava `-ENOTDIR` (ls vazio, exit 0).
+   Corrigido restaurando r15..rbx do `linux_frame` antes do `sysretq`.
+3. **`copy_user_argv` usava um único buffer estático `BUFS`** para argv
+   e envp: a 2ª chamada (envp) sobrescrevia o argv[0] (`/bin/ls` virava
+   `SHLVL=1`), o BusyBox não achava o applet e o `sh -c /bin/ls`
+   saía 127. Corrigido com dois buffers (`BUFS_A` argv, `BUFS_B` envp,
+   `slot` 0/1 em `src/compat/linux/elf.rs` + `src/kernel/syscall.rs`).
+4. **`do_write` só aceitava fd 1**: o bare `busybox` escreve o usage
+   no fd 2 (stderr) e recebia `-EBADF`, saindo 0 sem imprimir nada.
+   Corrigido aceitando fd 2 no serial (`src/kernel/syscall.rs`).
+5. **`elf::load` não seguia symlinks** (`/bin/ls` → `/bin/busybox`):
+   corrigido resolvendo links via `initramfs::readlink` (max 8)
+   — redundante com o `resolve_path` do `do_execve_linux`, mas deixa
+   o loader robusto para chamadas diretas.
+6. **Loader rejeitava ELF com PT_LOAD de `memsz==0`** (segmento de
+   dados vazio do `link.ld` com PHDRS): agora pula o segmento
+   (`continue`) em vez de rejeitar o ELF inteiro.
+7. **`vaddr_ok` exigia `>= 0x01000000`**: baixado para `0x00400000`
+   (BusyBox não-PIE em 0x400000), com exclusão das arenas e do kernel.
+8. **`do_poll` escrevia `revents` no offset errado** (`+4` em vez de
+   `+6`): corrigido para `.add(3)`.
+
+**Limpeza:** heartbeat `I1`/`C2` removido do serial (threads continuam
+girando para o poll do teclado); todos os prints DEBUG temporários
+(`LX...`, `SC ...`, `GETDENTS`, `EXECVE`) removidos. Estado do código:
+sem nenhum print DEBUG temporário.
+
+**Pendência conhecida (Fase 6, não bloqueia a Fase 5):** `busybox sh`
+interativo mostra o prompt `/ # `, envia `ESC[6n` (DSR) e lê a resposta
+do kernel (`ESC[3;5R`, 6 bytes, 1 a 1), mas depois **trava em userspace
+sem fazer mais nenhuma syscall** (verificado com trace `SC`: 6× `read`
+retornando 1 byte, depois nada — nem `poll`/`read`/`write`). A disciplina
+de linha TTY existe (`src/kernel/tty.rs`: modo raw via TCSETS, resposta
+ao DSR injetada na entrada, `poll`/`epoll` veem o buffer injetado), mas
+o line editing do ash não avança após o DSR — precisa de investigação
+mais funda do `ash` (provável estado do line editing). O atalho TCGETS →
+`-ENOTTY` foi testado e piorou (ash sai 127 + `#PF` user); não tentar
+de novo. O TCGETS continua retornando o termios (com o lflag atual).
+
+**O que vem a seguir:** Fase 6 — X11 + Openbox (abaixo).
+
+## ⏳ 6. X11 REAL + Openbox real (Fase 6) — EM ANDAMENTO
+
+**MUDANÇA DE DECISÃO 2026-12-03 20:46 (substitui o servidor X11 mínimo nativo como alvo):** o usuário quer o **X11 REAL portado, com Xorg real e Openbox real** — ou um WM mais leve, como o do Tiny Core (FLWM). O **servidor X11 mínimo nativo** (`userland/x11/`) passa a ser só **interino/teste**. A pedido do usuário (2026-12-03 20:44), cada item grande da Fase 6 é um marco separado, atualizado aqui imediatamente.
+
+**Itens da Fase 6, em ordem:**
+1. ✅ **epoll** — feito e validado (2026-12-03 23:22, ver abaixo).
+2. ✅ **Disciplina de linha TTY** — feita (2026-12-03 23:23, com a pendência conhecida do ash travar após o DSR, ver abaixo).
+3. ✅ **Servidor X11 mínimo nativo (INTERINO)** — feito e validado no QEMU (2026-12-04 00:18, ver abaixo). Não é mais o alvo final (decisão 2026-12-03 20:46).
+4. ✅ **WM estilo Openbox (INTERINO)** — feito e validado junto com o servidor (2026-12-04 00:18, taskbar com botão da janela).
+5. ✅ **Terminal (INTERINO)** — feito e validado junto com o servidor (2026-12-04 00:18, teclado + `help` + `run`).
+6. ✅ **Integração (INTERINO)** — servidor lança WM/term via fork+execve, validado no QEMU com screendump (2026-12-04 00:18).
+7. ⏳ **Suporte a binário dinâmico (ET_DYN/PIE) no loader** — implementado em 2026-12-04 (`src/compat/linux/elf.rs`: base de carga p/ programa 0x10000000 e interpretador 0x20000000; `ld-musl` + `libc.musl` + `dynhello` no initramfs, comando `dynhello` no shell; bugs corrigidos: PT_INTERP `ph+32`, AT_PHDR/AT_PHNUM no auxv). **Testado no QEMU (2026-12-04 01:00):** o execve passa (não há mais "execve falhou"), mas o ld-musl gira em userspace sem fazer syscalls (RIP avançando dentro do ld-musl, sem EXC, sem saída após 90 s). Provável relocação do ld-musl incompleta. Não bloqueia o Xfbdev estático (que é ET_EXEC).
+8. ✅ **Xorg real — Xfbdev 1.19.6 RODANDO no QEMU (2026-12-04 01:46, ver abaixo)** — caminho limpo (decisão 2026-12-03 21:11, versão corrigida 2026-12-04 00:35): xorg-server **1.19.6** compilado com musl estático (o 1.20.x NÃO contém o Xfbdev). O servidor sobe, fica rodando (sem fatal, sem exit), escuta em sockets Unix, compila o keymap XKB e desenha no framebuffer. **Pendente:** o refresh do display no screendump do QEMU (o X desenha na memória do fb, confirmado via QMP, mas o scanout do virtio-gpu não atualiza na captura — em investigação) e o loop de writev do X (85M syscalls, ver abaixo). Próximo: Openbox real 3.6.1 → xterm/st.
+9. ⏳ **Openbox real 3.6.1** — ELF Linux estático (musl), compilado fora, copiado para disk.img/initramfs, com sua cadeia (libX11/libxcb + pixman, fontconfig/freetype, pango + cairo + harfbuzz, glib-2.0, libxml2).
+10. ⏳ **Fallback FLWM** — só se o Openbox travar na pilha pango+cairo. WM do Tiny Core Linux, baseado em FLTK, bem mais leve, sem glib/pango. Não trocar em silêncio: documentar o motivo aqui e no Reboot.md.
+11. ⏳ **Terminal xterm (ou st)** sobre o Xorg real, com screendump no QEMU como prova (janelas, barra de título, cursor, teclado).
+12. ⏳ **Fechamento da Fase 6 + compatibilidade Linux (§8).**
+
+**Servidor X11 mínimo nativo — INTERINO (não é mais o alvo final) — ✅ FUNCIONANDO (2026-12-04 00:18):**
+- Fontes prontas e compilando limpo: `userland/x11/server.c` (com `main()` completo: fb, socket, setup, input, poll loop, fork+execve de wm/term), `libx11.h/.c` (com `XGetWMName` síncrono + fila de eventos pendentes, keymap com Shift), `wm.c` (taskbar + rastreamento de janelas), `term.c` (terminal 80x25 + shell embutido + `run <applet>` via pipe). `x11.elf` (0x02200000), `wm.elf` (0x02300000), `term.elf` (0x02400000) no initramfs (`/bin/x11`, `/bin/wm`, `/bin/term`); comando `x11` no shell `ovsb`.
+- **Validado no QEMU (2026-12-04 00:18, `build/serial-x11.log`, `build/screen-x11.png`, `screen-x11-term.png`, `screen-x11-run.png`, sem EXC):** servidor sobe (`X: servidor no ar, lancando wm+term`), fundo do root (0x1A2A3A) + taskbar (0x222222, botão ORRA azul, botão da janela "Terminal", relógio) + janela do terminal (640x200, barra de título azul, conteúdo preto, texto claro). Teclado funciona: `help` no terminal mostra a lista de comandos (texto 1145→2541 px), `run echo oi-x11` executa o BusyBox via pipe e mostra a saída (→2985 px). Mouse: cursor (seta branca) segue o ponteiro; clique foca/levanta a janela.
+- **Bugs reais encontrados e corrigidos ao depurar o interino (2026-12-03 23:47 → 2026-12-04 00:18):**
+  1. **Escalonador com starvation (kernel, `src/kernel/process.rs`):** o `scheduler()` pegava sempre o PRIMEIRO elegível da lista, não round-robin. Como processos novos vão p/ o topo (prepend), WM e term (girando em `do_read` de socket) monopolizavam a CPU e o servidor travava no `yield` e nunca voltava. Corrigido p/ round-robin de verdade (procura o próximo Running DEPOIS do atual, com wrap). Sem isso, nenhum servidor X multi-processo funcionaria — afeta o Xorg real também.
+  2. **`win_raise` com pai NULL (`server.c`):** `win_unlink` zera `w->parent` e o `win_link_top(w, w->parent)` dereferenciava NULL → `EXC vec=14 rip=0x2200c47`. Corrigido salvando o pai antes do unlink.
+  3. **`rid_base` igual p/ todos os clientes (`server.c` do_setup):** todos alocavam a partir de 0x1000000 e as janelas colidiam (terminal e taskbar com o mesmo id 16777217) — o `win_find` sempre retornava a primeira e a taskbar nunca era mapeada. Corrigido: `rid_base = (ci+1)<<24` por cliente.
+  4. **Foco em janela override-redirect (`server.c` MapWindow):** a taskbar (override-redirect, sem KeyPressMask) roubava o foco do terminal (corrida WM/term) e o teclado não chegava a nenhuma janela. Corrigido: `set_focus` só p/ janela normal no MapWindow.
+  5. **Value-list do CreateWindow (`libx11.c`):** o cliente sempre enviava 3 valores (bg, override, event_mask) mas a máscara só incluía override quando era 1 — o servidor lia o override como event-mask e a janela ficava com event_mask=0. Corrigido: máscara sempre inclui CWOverrideRedirect. (E a ordem bg/override/event-mask, bug anterior, já estava corrigida.)
+  6. **`parse_event` genérico (`libx11.c`):** o MapNotify tem layout diferente (event@4, window@8); o parser lia event@12 (= override_redirect+pad = 1 = root) e o WM ignorava o MapNotify. Corrigido: parse por tipo de evento.
+  7. **`read_exact` sem buffer (`libx11.c`):** lia direto do socket ignorando o buffer interno — quando reply+valor chegavam juntos, o valor ficava no buffer e o `read_exact` travava. Corrigido: drena o buffer interno primeiro.
+  8. **MapNotify perdido na corrida (`server.c`):** se o terminal mapeava antes do WM se inscrever no SubstructureNotify, o WM nunca rastreava a janela. Corrigido: ao se inscrever, o servidor reenvia MapNotify das janelas já mapeadas.
+  9. **`FbInfo` do kernel (`server.c`):** o servidor lia `info[0]` como width (na verdade é o addr u64) e o mmap do fb falhava com len=0. Corrigido p/ o layout real (addr u64 @0, width @8, height @12, pitch @16, size @20).
+  10. **Outros:** keymaps com 141 elementos (inicializadores designados), `waitpid` sem WNOHANG no loop (bloquearia), `orra_*` sem declaração no header, `size_t` sem typedef.
+- **Estado final do interino:** funcional e validado. Os arquivos de doc correspondentes (`docs/userland/x11/*.md`, `docs/kernel/process.rs.md`) ainda precisam ser escritos/atualizados.
+
+**Xorg real — Xfbdev 1.19.6 musl estático — ✅ RODANDO no QEMU (2026-12-04 01:46, `build/serial-xf-final.log`, `build/xfbdev-first-run.png`):**
+- **Build (caminho limpo, `xorg-build/`):** xorg-server **1.19.6** (o 1.20.14 NÃO tem Xfbdev — verificado no tarball; a última série com Xfbdev é a 1.19.x), musl estático, sem glibc dinâmica. Sysroot Alpine v3.20 + libs compiladas do fonte (libfontenc, libXfont2, freetype mínimo sem brotli, pixman sem LTO, libXdmcp sem `arc4random_buf`). Patch musl: `__uid_t`/`__gid_t` → `uid_t`/`gid_t` em `hw/kdrive/linux/linux.c`. Configure com `--enable-kdrive --enable-xfbdev` (KDRIVEFBDEV 1). O `-static` do libtool é descartado — religado manualmente. **Binário final:** `userland/build/Xfbdev`, ELF 64-bit, **ET_EXEC (não-PIE, `-no-pie`)**, estático, stripped, 3,5 MB, entry 0x400575, no initramfs como `/bin/Xfbdev`; comando `xfbdev` no shell (`-retro -xkbdir /usr/share/X11/xkb`).
+- **Validação no QEMU (2026-12-04 01:46):** boot → `xfbdev` → o servidor sobe e **fica rodando** (sem `Fatal server error`, sem exit, sem EXC). Passa por: lock file `/tmp/.tX0-lock`, VT (`/dev/tty0` + `/dev/tty1`), sockets Unix (listener em `/tmp/.X11-unix/X0`, abstrato + filesystem), keymap XKB (compila com os dados do xkeyboard-config 2.41 no initramfs) e desenha o stipple `-retro` no framebuffer (confirmado lendo a memória do guest via QMP: o fb muda de `0xff202028` p/ `0x00000000`/`0x00ffffff`).
+- **Bugs reais encontrados e corrigidos no caminho (2026-12-04 00:47 → 01:46):**
+  1. **Loader ELF — PT_INTERP com tamanho errado (`src/compat/linux/elf.rs`):** lia `ph+16` (p_vaddr=624) em vez de `ph+32` (p_filesz); todo binário dinâmico falhava o execve. Corrigido p/ `ph+32`.
+  2. **auxv sem AT_PHDR/AT_PHNUM (`elf.rs` `build_stack`):** um PIE (static-pie e ld-musl) precisa deles p/ se relocar; sem eles o Xfbdev e o dynhello travavam antes da 1ª syscall (zero syscalls, sem EXC). Adicionados AT_PHDR (3), AT_PHENT (4), AT_PHNUM (5). (O dynhello/ld-musl continua travando na relocação — ver pendência; o Xfbdev foi resolvido pelo item 3.)
+  3. **Xfbdev como static-pie (ET_DYN) não inicia (`xorg-build/`):** religado com `-static -no-pie` → ET_EXEC, como o BusyBox. O Xfbdev passou a rodar e fazer syscalls.
+  4. **`/tmp/` somente-leitura (`src/kernel/tmpfs.rs`, novo):** o X precisa criar `/tmp/.tX0-lock` e `/tmp/.X11-unix/`. Criado tmpfs mínimo em RAM (16 arquivos × 4 KB, `FD_TMP=10`, read/write/lseek/fstat/stat/unlink/link/mkdir). Erro original: `Could not create lock file in /tmp/.tX0-lock`.
+  5. **`user_path_str` com buffer estático único (`syscalls.rs`):** chamar 2× (old/new do `link`) faz o 2º sobrescrever o 1º — o old virou `"/tmp/.X0-lockk"` e o link falhava com ENOENT (`Can't read lock file /tmp/.X0-lock`). Corrigido copiando o 1º caminho p/ buffer local antes de ler o 2º. Também implementados `link` (86), `flock` (73, no-op), `mkdir`/`mkdirat` (83/258, `/tmp/` OK).
+  6. **`/dev/tty0` inexistente (`syscalls.rs`):** `LinuxInit: Cannot open /dev/tty0`. Adicionado `VfsNode::DevTty0` (`FD_TTY=11`, qualquer `/dev/ttyN`) + ioctls VT (`VT_OPENQRY/GETMODE/SETMODE/GETSTATE/ACTIVATE/WAITACTIVE`, `KDSETMODE/KDGETMODE/KDGKBMODE/KDGKBTYPE`, `TIOCGWINSZ`) como no-op de sucesso.
+  7. **Socket abstrato (`syscalls.rs` bind/connect):** o X usa socket abstrato (`sun_path` começa com NUL); o parse parava no NUL e dava `len=0` → `Cannot establish any listening sockets`. Corrigido: se o 1º byte é NUL, o nome tem tamanho `addrlen-2` (não é NUL-terminado).
+  8. **mmap/brk com memória não-zerada (`src/kernel/anon.rs`):** o `alloc` reutilizava blocos liberados sem zerar; o Linux garante mmap anônimo zerado. O X/musl batia em asserts que compilam p/ `hlt` → `EXC vec=13 rip=0x6a80c8`. Corrigido zerando o bloco no `alloc` (reuso e bump).
+  9. **XKB sem dados (`userland/xkb/`, `src/kernel/initramfs.rs`):** `XKB: Failed to compile keymap` / `Failed to activate virtual core keyboard`. Adicionados os 290 arquivos do xkeyboard-config 2.41 (3,9 MB) ao initramfs em `/usr/share/X11/xkb/` + `-xkbdir /usr/share/X11/xkb` no argv (o default é o prefix de build, que não existe no ORRA).
+  10. **FBIOPAN_DISPLAY sem flush (`syscalls.rs` `ioctl_fb_linux`):** o `FBIOPAN_DISPLAY` (0x4606) agora dispara `vesa::flush()` (TRANSFER+FLUSH do virtio-gpu), que é o sinal padrão do fbdev de que o conteúdo mudou.
+- **Pendências conhecidas (não bloqueiam o X rodando):**
+  - **Refresh do display no screendump — ✅ RESOLVIDO na noite 2026-12-04 (ver seção da noite abaixo):** era o KDrive nunca emitir `FBIOPAN_DISPLAY`; fix com `tick_hook()` (scheduler+flush a cada 200k syscalls) e flush no `FBIOPUT_VSCREENINFO`. Primeiro print válido: `build/screen-xfbdev-tickonly.png` (1.017.600 px diferentes).
+  - **Loop de writev do X:** o Xfbdev faz ~85M syscalls `writev` (SC 20) em ~40 s, sem passar por poll/epoll_wait e sem ceder a CPU (faminto). É o que impedia os flushes periódicos de dispararem (o flush passou a ser feito no `FBIOPAN_DISPLAY`, que é o correto). A causa do loop (provável escrita num socket/fd que retorna imediatamente) ainda não foi diagnosticada.
+  - **ET_DYN/PIE (item 7):** o `dynhello` (dinâmico, via ld-musl) execve passa mas o ld-musl gira em userspace sem syscalls (RIP avançando dentro do ld-musl, sem EXC). Provável relocação do ld-musl incompleta no nosso loader. Não bloqueia o Xfbdev estático.
+  - **Fontes:** os warnings `_FontTransOpen: Unable to Parse address ${prefix}/share/fonts/X11/...` são não-fatais (o X usa fontes embutidas); as fontes reais (`${prefix}` = prefix de build) ainda não estão no initramfs.
+- **Arquivos:** `userland/build/Xfbdev`, `src/kernel/tmpfs.rs` (novo), `src/compat/linux/elf.rs` (PT_INTERP + AT_PHDR), `src/compat/linux/syscalls.rs` (tmpfs, `/dev/tty0`, VT ioctls, socket abstrato, `link`/`flock`/`mkdir`/`unlink`, `FBIOPAN_DISPLAY`→flush), `src/kernel/anon.rs` (zeroing), `src/kernel/process.rs` (`FD_TMP`, `FD_TTY`), `src/kernel/syscall.rs` (read/write/lseek p/ `FD_TMP`/`FD_TTY`), `userland/xkb/` (290 arquivos), `userland/shell/main.c` (comando `xfbdev`).
+
+**Fase 6 — já pronto (2026-12-03 23:22):**
+- **`epoll` (Linux 213/232/233/291)** — `src/kernel/epoll.rs` (novo):
+  level-triggered, EPOLLIN/EPOLLOUT, max 8 instâncias × 16 fds,
+  `epoll_event` packed (12 bytes: events u32 @+0, data u64 @+4).
+  Validado no QEMU (`build/serial-epoll.log`): `epoll-test`
+  (pipe + epoll_create1 + epoll_ctl ADD + write + epoll_wait → 1 evento,
+  data=0x42) → `epoll OK`, sem EXC. (`userland/epoll-test.c`,
+  base 0x02700000, `/bin/epoll-test` no initramfs.)
+- **Disciplina de linha TTY** — `src/kernel/tty.rs` (novo): modo raw
+  via TCSETS (lflag aplicado; TCGETS devolve o lflag atual), `do_read`
+  raw (bytes imediatos, sem esperar `\n`; ECHO se setado), resposta ao
+  DSR `ESC[6n` injetada na entrada (`ESC[{row};{col}R`, cursor rastreado
+  da saída serial), `poll`/`epoll` veem o buffer injetado. O `ash`
+  interativo agora chega ao prompt, envia o DSR e lê a resposta — mas
+  trava em userspace depois (ver pendência na Fase 5 acima).
+
+**Fase 6 — falta (alvo novo, atualizado 2026-12-04 ~03:00):** (1) X ficar em pé — bloqueado pelo espaço de endereço compartilhado (ver seção da noite: o filho xkbcomp sobrescreve o código do X em 0x400000; precisa de CR3 por processo ou ET_DYN funcionando); (2) Openbox real 3.6.1 em build (pango do fonte via meson; binário ainda não pronto) — ou FLWM se o Openbox travar na pilha pango+cairo; (3) xterm/st sobre o Xorg real (depende de (1)). Ver `docs/desktop-x11-openbox.md` (atualizado 2026-12-03 20:46) para o que o Xorg precisa e o que falta no kernel.
+
+## ⏳ 7. Compatibilidade Linux (Reboot.md §8) — PENDENTE (especificada)
+
+Dois modos de syscall, tradução via `src/compat/linux/`, STAR/LSTAR,
+carregador ELF (binfmt), linker dinâmico, VFS/dispositivos. O fluxo do
+binário: compilar o ELF (Xorg/openbox) fora, num Linux normal → copiar
+para `disk.img`/initramfs → boot via GRUB → `execve` → programa em
+Ring 3 fazendo syscalls Linux traduzidas. O `star.rs` da Fase 3 é o
+primeiro passo desta camada.
+
+## ✅ Noite 2026-12-03 → 2026-12-04 — display, XKB, §8, Game Boy, PNG
+
+Trabalho noturno (usuário dormindo). Resumo do que mudou de 02:00 a ~03:00 UTC:
+
+### ✅ Display do Xfbdev no screendump — RESOLVIDO (marco visual)
+- **Causa raiz:** o KDrive fbdev **nunca emite `FBIOPAN_DISPLAY`** (grep no xorg-server 1.19.6: só `FBIOGET/PUT_VSCREENINFO`, `FBIOGET_FSCREENINFO`, `FBIOPUTCMAP`, `FBIOBLANK`). O gancho de flush do kernel estava pendurado num ioctl que o X nunca chama. Confirmado via QMP `pmemsave`: o stipple `-retro` ESTAVA na memória do guest (791.530 px `0x00000000` + 232.192 px `0x00ffffff`), mas o screendump mostrava o padrão da Fase 4 (0 px diferentes).
+- **Fix 1 — `tick_hook()` (`src/kernel/syscall.rs`, novo):** a cada 200.000 syscalls, chama `scheduler()` (preempção cooperativa) e, se virtio, `vesa::flush()`. Chamado no topo dos dois dispatchers (nativo `syscall_dispatch` e Linux `linux_syscall_dispatch`). Motivo do scheduler: um processo em loop de syscalls (o X em writev) nunca cedia a CPU e o `init_thread` (que fazia o flush periódico) morria de fome.
+- **Fix 2 — flush no `FBIOPUT_VSCREENINFO` (0x4601) (`src/compat/linux/syscalls.rs` `ioctl_fb_linux`):** soma `vesa::flush()` ao aceitar o mode-set (o único ioctl de fb que o X emite depois de pintar).
+- **Fix 3 (anterior, mantido):** flush periódico no `init_thread` (`src/kernel/main.rs`, a cada 5.000.000 de iterações, se virtio).
+- **Prova (`build/screen-xfbdev-tickonly.png`, 02:2x):** **1.017.600 px diferentes** da Fase 4 — o stipple `-retro` (preto/branco, 768.000 px pretos + 256.000 px brancos) em tela cheia. **Primeiro print válido do Xorg real.** (O print mostra só o stipple porque nenhum cliente X rodou ainda — sem WM/janelas.)
+- **Regressão encontrada e revertida no caminho:** `socket::write_to` retornando `-EAGAIN` quando sem peer/sem espaço quebrou o Xfbdev (heap do musl corrompido, `EXC vec=13 rip=0x6a7ac3`, o `hlt` do `a_crash` do musl). Voltou a retornar 0 (ver `src/kernel/socket.rs`, nota). O loop de writev continua existindo, mas o `tick_hook` o contém (outros processos passam a ter CPU).
+
+### ✅ Loop de writev do X — causa encontrada
+- `socket::write_to` (`src/kernel/socket.rs`) retornava **0** quando o peer não existia ou o buffer estava cheio — o X tratava como "0 bytes escritos, tente de novo" e girava (~85M writev em 40 s). No Linux, write em socket não-bloqueante sem espaço retorna `-EAGAIN` e o processo vai p/ o poll. A troca p/ `-EAGAIN` foi tentada e **revertida** (ver regressão acima — o X não lida bem com o EAGAIN nesse caminho; investigar depois com calma). O `tick_hook` mitiga o sintoma (o X não mais mata os outros processos de fome).
+
+### ✅ xkbcomp 1.4.7 — compilado (musl estático, ET_EXEC)
+- O Xfbdev chama `xkbcomp` via `popen()` p/ compilar o keymap (`xkb/ddxLoad.c`, `RunXkbComp`); sem ele o servidor morria com `XKB: Failed to compile keymap` → `Fatal server error: Failed to activate virtual core keyboard`. O 1.19.6 **sempre** roda o xkbcomp (não há atalho de `.xkm` pré-compilado — verificado no fonte; o `.xkm` em `userland/xkb/compiled/server-0.xkm` é lido só DEPOIS do xkbcomp escrever).
+- Build (`xorg-build/xkbcomp-1.4.7/`, autotools, musl-gcc): libs `libxkbfile.a` (já estava no sysroot) + `libX11.a`/`libxcb.a`/`libXau.a`/`libXdmcp.a` (APKs Alpine extraídos p/ o sysroot). Detalhe: o `pkg-config` devolvia `-lX11 -lxkbfile` (ordem invertida — faltava `XKeysymToString`); corrigido passando `XKBCOMP_LIBS="-lxkbfile -lX11 -lxcb -lXau -lXdmcp"` na mão. `-static -no-pie` → ET_EXEC (static-PIE/ET_DYN NÃO funciona — ver §8). Binário: `userland/build/xkbcomp` (1,3 MB, stripped), no initramfs como `/bin/xkbcomp`. Testado no host (compila `server-0.xkm` idêntico em estrutura ao do xkbcomp do Ubuntu).
+- **Pilha libX11 completa no sysroot** (`xorg-build/sysroot/usr/lib/`): `libX11.a`, `libxcb*.a`, `libXext.a`, `libXrender.a`, `libXinerama.a`, `libXcursor.a`, `libXft.a`, `libXfixes.a`, `libxkbfile.a` + headers (`Xlib.h`, `Xutil.h`, `XKBfile.h`) — tudo de APKs Alpine v3.20 (`-dev` + `-static`) extraídos. Falta só `libXrandr.a` (não existe `-static` p/ ele no Alpine — só `.so`; p/ Openbox estático, compilar do fonte ou `--disable-xrandr`).
+
+### ⏳ Xfbdev NÃO fica em pé — bloqueador: espaço de endereço compartilhado
+- Com o `tick_hook`, o filho xkbcomp do X finalmente RODA — e o X morre logo depois (`exit pid=5/6 code=127`, `XKB: Failed to compile keymap`, `Fatal server error`). Por quê (diagnóstico completo, 02:40–02:55):
+  1. **`popen()` falhava com EINVAL** porque o musl usa `pipe2` (SC 293) e o dispatcher mapeava **292→`epoll_ctl_old` e 293→`epoll_wait` (errado!)**. Números certos (`unistd_64.h`): **291=epoll_create1, 292=dup3, 293=pipe2, 294=inotify_init1**. Corrigido em `src/compat/linux/syscalls.rs`: **292→`do_dup2` (dup3), 293→`do_pipe` (pipe2), 281→`epoll_wait` (epoll_pwait, que é 281 e não estava mapeado)**.
+  2. **Depois, `popen()` falhava com ENOSYS** porque o musl usa `clone(CLONE_VM|CLONE_VFORK|SIGCHLD)` (vfork) e o handler de `clone` (SC 56) rejeitava qualquer `CLONE_VM` com `-ENOSYS`. Corrigido: `CLONE_VM` **com** `CLONE_VFORK` é tratado como fork normal (o filho execve/exit logo); `CLONE_VM` sem `VFORK` (thread real) continua `-ENOSYS`.
+  3. **`fork` não incrementava o refcount dos sockets** (`src/kernel/process.rs` `fork_current`: `(*child).fds = (*parent).fds` sem `add_ref`): o primeiro `close` destruía o endpoint que o outro ainda usava → o `popen("r")` lia EOF imediato. Corrigido: `add_ref` p/ cada `FD_SOCKET` copiado.
+  4. **`do_exit` não fechava os fds** (`src/kernel/syscall.rs`): o peer de um pipe nunca via o EOF e o leitor bloqueava p/ sempre. Corrigido: `do_exit` fecha todos os fds (via `fd_close`, que agora também dá `socket::destroy` no endpoint — antes só o `do_close` fazia isso).
+  5. **Bug latente achado no caminho — `getdents64` de `/bin` dava PANIC** (`syscalls.rs:358 index out of bounds: the len is 64 but the index is 64`): `/bin` tem 14 arquivos + 53 symlinks = 67 entradas > 64. Corrigido: tabelas 64→128 (`dir_entries`, `do_getdents64`, `list_links`) e `list_dir` 16→32, com guarda anti-overflow (trunca em vez de panicar). O panic handler (`src/kernel/main.rs`) agora imprime `arquivo:linha + mensagem`, não só o arquivo.
+  6. **Bloqueador restante — endereço compartilhado:** o kernel tem **um único `pml4` global** (sem CR3 por processo). Todos os ELFs Linux carregam em **0x400000** (só o shell nativo está em outro base, 0x2000000). Quando o filho do X faz `execve(/bin/sh)` (busybox, 0x400000), ele **sobrescreve o próprio código do X** (0x400000–0x740000) no espaço compartilhado — e o heap do filho (brk logo após 0x400000) colide com o heap do pai. É por isso que o X morre com corrupção de heap/GPF assim que qualquer filho roda, e por isso o `poptest` (popen) lia EOF e faultava (`EXC vec=14 rip=0x40487b`, o pai faultando no próprio código sobrescrito). **Prova:** `readelf` mostra shell.elf em 0x2000000 e busybox/Xfbdev/xkbcomp/poptest/gb todos em 0x400000.
+- **O que falta p/ o X ficar em pé (próximo passo de kernel, grande):** **espaços de endereço por processo** (CR3 por processo + cópia das tabelas de páginas no `fork`, ou COW) — OU fazer o ET_DYN/static-PIE funcionar (o filho carregaria em 0x10000000, longe do 0x400000 do pai). Testado: `hello-pie` (static-PIE) **trava** (gira sem syscalls, igual ao ld-musl) — o loader (`elf.rs`, `build_stack` com AT_PHDR/AT_PHENT/AT_PHNUM/AT_ENTRY) parece correto na inspeção; a causa do giro na auto-relocação do musl ainda não foi isolada. **Não tentar o atalho `-kb`:** o `InitKeyboardDeviceStruct` compila o keymap via XKB mesmo com a extensão desligada (verificado no fonte).
+- **Estado atual do X:** sobe, desenha o stipple (print válido), morre em ~30 s no `xkbcomp` (Fatal server error). O servidor X11 **interino** (nativo) continua funcionando como desktop provisório (WM + terminal validados em 2026-12-04 00:18).
+
+### ✅ Emulador Game Boy — RODANDO no QEMU (Peanut-GB + dmg-acid2)
+- Frontend próprio `userland/gameboy/gb.c` (Peanut-GB, MIT, `peanut_gb.h` vendado) sobre `/dev/fb0` + `/dev/input/event0` (o nó faltava na camada Linux — adicionado `VfsNode::DevInputEvent0` em `syscalls.rs`: `resolve_path`, stat/fstat/statx, `open_node`, `access`; o `read` já despachava p/ `do_read`). Paleta DMG verde, LCD 160×144 escalado 5× (800×720) centralizado em 1280×800, flush via `FBIOPAN_DISPLAY` (0x4606), teclado PS/2 set 1 (setas, Z=A, X=B, Enter=Start, Shift=Select, Esc=sair), cart RAM 128 KiB, pacing por busy-loop (sem relógio real: `clock_gettime`/`nanosleep` retornam 0).
+- **Validação no QEMU (`build/screen-gb-acid2.png`, `build/serial-gb-acid2.log`):** `gb` → `ROM 32768 bytes, titulo: DMG-ACID2`, `fb 1280x800 mmap ok`, `teclado ok`. Screendump: **960.000 px diferentes** da Fase 4; o rosto do `dmg-acid2` pixel-exato (verde DMG 4 tons, `HELLO WORLD!` em cima, `dmg-acid2 by Matt Currie` embaixo) — **prova de CPU+PPU corretos**. Comando `gb [rom]` no shell (padrão `/roms/dmg-acid2.gb`).
+- **Tobu Tobu Girl (jogo de verdade):** fonte clonada em `tmp-dl/tobu-src/`, GBDK 4.6.0 baixado (`tmp-dl/gbdk-linux64.tar.gz`, não extraído). **Bloqueador:** o build usa `MMLGB.jar` via `java` e não há Java instalado. Pendente: instalar `default-jre-headless` (apt) quando liberar, compilar e testar jogável. ROMs: só homebrew livre (dmg-acid2 MIT, Tobu MIT/CC-BY) — nunca ROM comercial.
+- **Teste da §8 que o GB fez:** carregador ELF estático, `open`/`read` de ROM, `mmap` do fb0, `ioctl` fb, `read` de `/dev/input/event0`, `fstat`/`statx`. **Sem som** (sem driver de áudio) e **sem timing real** (pacing por spin; calibrar `delay` via `argv[2]`).
+
+### ✅ PNG / wallpaper — RODANDO no QEMU (stb_image)
+- **O Redondo NÃO tinha PNG** (busca em `~/workspace/ovsbk-main/`: zero ocorrências de png/libpng/stb_image/zlib/inflate; o compositor usava pixels crus ARGB via `wl_shm`). O ORRA também não tinha. A lembrança do usuário não se confirma no código disponível.
+- `userland/wallpaper/wallpaper.c` + `stb_image.h` v2.34 (domínio público, single-header, inflate próprio — funciona no userland freestanding; `stbi_load(..., 4)` força RGBA8; modos `fit`/`fill`/`stretch`; RGBA→B8G8R8A8; flush 0x4606). PNG de exemplo `userland/build/wallpaper.png` (1280×800 RGB, gerado com PIL).
+- **Validação no QEMU (`build/screen-wallpaper.png`, `build/serial-wallpaper.log`):** `wallpaper` → `1280x800, canais originais 3, modo fit`, `ok, 1280x800 na tela`, exit 0; screendump **1.023.731 px diferentes**, **pixel-idêntico ao PNG de origem** (comparado linha a linha — a faixa escura embaixo é do próprio PNG, não bug do blit). Comando `wallpaper [png] [fit|fill|stretch]` no shell. Formatos: PNG 8/16-bit, paleta, cinza, RGB/RGBA, interlaced (Adam7), `tRNS`; sem APNG. (A libpng 1.6.57 existe no sysroot como dependência do FreeType, mas não é usada p/ wallpaper.)
+
+### ✅ §8 — progresso desta noite (não fechada)
+- Fechado: `pipe2` (293), `dup3` (292), `epoll_pwait` (281), `clone` CLONE_VM|CLONE_VFORK, `fork` refcount de sockets, `do_exit` fecha fds, `getdents64` 128 entradas, `/dev/input/event0` na camada Linux, panic handler com linha+mensagem.
+- Pendente: **espaços de endereço por processo** (CR3 por processo / COW) — bloqueia filhos de processos Linux (xkbcomp do X, e qualquer `popen`/`system` de programa com malloc); **ET_DYN/ld-musl/static-PIE** (gira sem syscalls — causa na auto-relocação ainda não isolada); **dup2 p/ fd alto** (`dup2(1,9)` → EBADF porque os fds 0/1/2 têm kind `FD_NONE` — o `do_write`/`do_read` os trata por número, mas o `fd_dup2` exige kind válido; fix correto: kind `FD_STD` p/ 0/1/2 no `create_process`); **relógio real** (`clock_gettime`/`nanosleep` retornam 0 — sem pacing de 59,73 fps p/ o GB e sem `poll`/`epoll_wait` com timeout real); **som** (sem driver de áudio); **`write_to` → `-EAGAIN`** (revertido — ver regressão acima).
+
+### ⏳ Openbox real 3.6.1 — em andamento (build)
+- Pilha libX11 completa no sysroot (ver acima). Faltava o **pango** (não existe `pango-static` no Alpine v3.20): build do fonte em andamento (`xorg-build/pango-1.52.2/`, meson 1.12.1 + ninja via pip, cross-file `musl-cross.ini` atualizado p/ `~/workspace/toolchains/`). Libs estáticas já no sysroot p/ o pango: glib, cairo, harfbuzz, fribidi, fontconfig, freetype, libpng, pixman. Depois: Openbox 3.6.1 (autotools) — sem `libXrandr.a` no sysroot (só `.so`), usar `--disable-xrandr` (e `--disable-xinerama` se preciso). **Mesmo com o binário pronto, ele só vai RODAR quando o X ficar em pé** (bloqueador do endereço compartilhado acima). Fallback documentado: FLWM (FLTK + libX11) se o Openbox travar na pilha pango+cairo.
+- **xkbcomp 1.4.7** já compilado (ver acima) — era o pré-requisito do X, não do Openbox.
+
+### 🗂️ Organização / pacote / push — a fazer nesta noite
+- (a preencher ao fechar: `prints/` organizado, `ovsbk-orra-pacote-amanha.zip`, resultado do push.)
+
+### 🪟 Regra do desktop final — programas NA JANELA (2026-12-03 23:58, usuário)
+- Com Openbox (ou FLWM) sobre o Xfbdev, os programas são **clientes X em janelas gerenciadas pelo WM** (barra de título, foco, mover/fechar) — não em tela cheia direta no `/dev/fb0`. Vale p/ xterm/st, p/ o emulador Game Boy (versão X11/SDL ou frontend X11 próprio) e p/ qualquer outro programa gráfico.
+- O modo direto no fb0 (GB atual `userland/gameboy/gb.c`, wallpaper) fica só como **fallback/teste sem X**, ou como plano de fundo.
+- Teste de aceitação: Xfbdev + Openbox + pelo menos 2 janelas abertas (ex.: xterm + Game Boy), com barra de título, foco e mouse no screendump. Também registrado no Reboot.md (§5, Fase 6).
+
+### ⏳ Openbox — pango do fonte: saga do sysroot (2026-12-04 03:00–03:35)
+- **Pango 1.52.2 (meson) — deps faltantes, resolvidas com APKs Alpine v3.20 extraídos p/ o sysroot:** `pcre2-dev-10.43-r0` (glib pedia `libpcre2-8`), `libffi-dev-3.4.6-r0` (gobject pedia `libffi`), `util-linux-dev-2.40.1-r1` + `util-linux-static-2.40.1-r1` (gio pedia `mount.pc`/`libmount.a`/`libblkid.a`), `expat-dev-2.8.1-r0` + `expat-static-2.8.1-r0` (fontconfig pedia `expat.pc`), `zlib-static-1.3.2-r0` (o APK instala `libz.a` em `/lib`, não `/usr/lib` — copiado p/ `sysroot/usr/lib/`).
+- **Wraps quebrados removidos** (`pango-1.52.2/subprojects/`): o meson caía em fallback de subprojeto glib (por gio não achado) e o gvdb vinha incompleto; removidos `glib.wrap`, `gvdb.wrap`, `pcre2.wrap` + os dirs `subprojects/glib` e `subprojects/pcre2-10.46`. Com as deps instaladas o meson usa o glib do sistema.
+- **Aprovação pendente (NÃO repetir sem pedir):** numa tentativa, o meson tentou `git clone https://gitlab.freedesktop.org/fontconfig/fontconfig` (fallback do fontconfig) e a aprovação expirou sem resposta — o clone não aconteceu. Resolvido instalando o `expat-dev`; o fallback não é mais necessário.
+- **LTO — o problema maior:** as `.a` do Alpine p/ `cairo`, `harfbuzz`, `libmount`, `libblkid` foram compiladas com LTO (seções `.gnu.lto`), e o musl-gcc 11.2.1 **não tem `liblto_plugin.so`** — o ld 2.37 rejeita os objetos (`plugin needed to handle lto object`) e os símbolos somem. Solução: **rebuild do fonte sem LTO** (`-Db_lto=false`):
+  - **harfbuzz 8.5.0 ✅ instalado no sysroot** (`xorg-build/src/harfbuzz-8.5.0/`, meson, `-Dglib=enabled -Dgobject=enabled -Dfreetype=enabled`): `libharfbuzz.a`, `libharfbuzz-subset.a`, `libharfbuzz-cairo.a`, `libharfbuzz-gobject.a` (0 LTO), headers em `sysroot/usr/include/harfbuzz/` (incl. gerados `hb-version.h`, `hb-features.h`, `hb-gobject-enums.h`), `.pc` escritos à mão (`harfbuzz.pc`, `harfbuzz-subset.pc`, `harfbuzz-cairo.pc`, `harfbuzz-gobject.pc`). Os utils (`hb-shape`, `hb-view`) não foram linkados — só falham por causa do `libcairo.a` LTO antigo, que o rebuild do cairo resolve; não são necessários p/ o pango.
+  - **cairo 1.18.4 ⏳ em build** (`xorg-build/src/cairo-1.18.4/`, meson, `-Dfontconfig=enabled -Dfreetype=enabled -Dpng=enabled -Dxcb=enabled -Dxlib=enabled`).
+  - **util-linux 2.40.1 ✅ libs rebuildadas** (`xorg-build/src/util-linux-2.40.1/`, autotools, `--disable-all-programs --enable-libmount --enable-libblkid --enable-libuuid`): `libmount.a`/`libblkid.a`/`libuuid.a` sem LTO, copiados p/ o sysroot.
+- **Fixes do sysroot p/ link estático (todos em `xorg-build/`):**
+  - `pkg-config-static` (wrapper): o meson chama `pkg-config --libs` sem `--static` e os `.pc` do Alpine escondem as deps em `Requires.private` (`libffi`, `libpcre2-8`, `mount`, `zlib`...) — o wrapper injeta `--static` quando vê `--libs`. `musl-cross.ini` atualizado p/ usá-lo.
+  - `libintl.a` (stub, em `sysroot/usr/lib/`): o glib do Alpine referencia os símbolos `libintl_*` do gettext e o musl não tem libintl separada — stub com os 9 símbolos (`libintl_gettext`, `dgettext`, `dcgettext`, `ngettext`, `dngettext`, `dcngettext`, `textdomain`, `bindtextdomain`, `bind_textdomain_codeset`) encaminhando p/ o `gettext()` da própria libc musl (fonte: `/tmp/intl.c`).
+  - **`.so` movidos p/ `sysroot/usr/lib/no-shared/`** (134 arquivos, reversível): o meson resolvia `-lX11` p/ `libX11.so` e o ld 2.37 não lê os `.so` do Alpine (gcc 13, seção `.relr.dyn` — `unknown type [0x13]`). Builds 100% estáticos agora só acham `.a` (79 restantes).
+- **Próximo:** instalar o cairo novo → `meson setup` do pango de novo → `ninja` → Openbox 3.6.1 (autotools, `--disable-xrandr`). **Bloqueador do X ficar em pé continua o mesmo** (espaço de endereço compartilhado — ver acima); o Openbox só roda depois dele.
+
+### ✅ Pango 1.52.2 / Cairo 1.18.4 / HarfBuzz 8.5.0 — INSTALADOS no sysroot (2026-12-04 03:37)
+- **Cairo 1.18.4 ✅** (`xorg-build/src/cairo-1.18.4/`, meson, `-Db_lto=false`): `ninja` 166/166 rc=0, `DESTDIR=sysroot ninja install` rc=0. `libcairo.a` sem LTO, `cairo.pc` 1.18.4.
+- **Pango 1.52.2 ✅** (`xorg-build/pango-1.52.2/`, meson): `ninja` 142/142 rc=0, install rc=0. `libpango-1.0.a`, `libpangocairo-1.0.a`, `libpangoft2-1.0.a`, `libpangoxft-1.0.a` — todos sem LTO, `pango.pc` 1.52.2.
+- Com isso a pilha do Openbox está completa no sysroot: libX11/libxcb/libXext/libXrender/libXinerama/libXcursor/libXft/libXfixes/libxkbfile + glib/gobject/gio + cairo + harfbuzz + pango + fontconfig/freetype/libpng/pixman + libxml2 (+ liblzma) + libffi/pcre2/mount/blkid/uuid/zlib/expat.
+
+### ⏳ Openbox 3.6.1 — compilado, briga do link estático (2026-12-04 03:38–03:50)
+- Tarball `http://icculus.org/openbox/releases/openbox-3.6.1.tar.gz` (962 KB) em `xorg-build/src/openbox-3.6.1/`.
+- Configure: `config.sub` de 2008 não conhecia `musl` — patchado (adicionado `linux-musl*` em 2 lugares, testado `./config.sub x86_64-linux-musl` → `x86_64-pc-linux-musl`). Opções: `--host=x86_64-linux-musl --prefix=/usr --disable-shared --disable-xrandr --disable-startup-notification --disable-session-management --disable-nls --disable-librsvg --disable-imlib2 --x-includes/--x-libraries=sysroot` + `LIBS="-lxcb -lXau -lXdmcp"` (o teste do `XOpenDisplay` do autoconf falha sem eles, porque a libX11 estática precisa do xcb) + `CFLAGS` com `-I.../include/freetype2` (o `PANGO_CFLAGS` vinha com caminho duplicado `sysroot/home/hatch/.../sysroot/.../freetype2`, inexistente). Deps extras instaladas: `xz-dev` + `xz-static` 5.8.3 (libxml2 pedia `liblzma`).
+- **Build OK (make rc=0), mas o binário saía dinâmico (ET_EXEC + INTERP `/lib/ld-musl-x86_64.so.1`, NEEDED `libc.so`)** mesmo com `LDFLAGS="-static -no-pie"`: o libtool descarta o `-static` quando linka as libs internas como compartilhadas; `--disable-shared` sozinho não resolveu. Tentativa com `-all-static` no LDFLAGS do configure quebrou o teste do compilador (rc=77 — `-all-static` é flag do libtool, não do gcc). Correto: configure com LDFLAGS normal e `make LDFLAGS="-all-static -static -no-pie -L.../sysroot/usr/lib"`.
+- **Cuidado:** dois builds rodaram ao mesmo tempo no mesmo diretório e corromperam o binário (segmentos INTERP/DYNAMIC com offset 0, `file` confuso) — **nunca rodar 2 makes no mesmo dir**. Rebuild limpo único em andamento (`make distclean` + configure + make com `-all-static`).
+- Depois do binário estático ET_EXEC: copiar p/ `userland/build/openbox` + initramfs `/bin/openbox`, testar no QEMU (mas só roda quando o X ficar em pé — bloqueador do endereço compartilhado).
+
+### ⏸️ Tobu Tobu Girl — PAUSADO (aguardando decisão do usuário)
+- GBDK 4.6.0 extraído (`tmp-dl/gbdk/`, `lcc` presente). `MMLGB.jar` v0.1 baixado (18,8 KB, JAR válido) p/ `tmp-dl/tobu-src/MMLGB.jar`. `pyimgtogb` clonado (`tmp-dl/pyimgtogb/`, `imgtogb.py` presente). Submódulo `mmlgb` inicializado (`tmp-dl/tobu-src/mmlgb/driver/` presente). **Java instalado** (`default-jre-headless`, OpenJDK 21.0.13.1, `/usr/bin/java`).
+- **Bloqueio:** ao inicializar o submódulo `mmlgb`, o resultado foi sinalizado por um check de risco de execução (o conteúdo entregue pode rodar código durante o processamento). Por regra de segurança, **não vou compilar (`make`), nem copiar esses arquivos p/ o repo/initramfs/PATH, até o usuário autorizar explicitamente em palavras claras**. O emulador continua validado com o `dmg-acid2` (MIT); o Tobu fica pendente dessa autorização.
+- (Se autorizado, o próximo passo é compilar o Tobu a partir do fonte em `tmp-dl/tobu-src/` e testar jogável no QEMU — os detalhes ficam p/ quando houver autorização.)
+
+## Noite 2026-12-04 04:50–07:35 UTC — X em pé, keymap OK, display e Openbox bloqueados
+
+### ✅ Xfbdev fica em pé — causa raiz era o `linux_frame` global (2026-12-04 05:08)
+- **Sintoma:** o X crashava no `Pclose()` do xkbcomp (`EXC vec=13 rip=0x6a7ac3`, depois `0x624c83`) com `free()` recebendo ponteiro p/ string estática (`"bw"` do libXfont, depois `"XineramaWindow"`). Fontes instaladas e libXfont rebuildado sem FreeType não resolveram (o crash só mudou de endereço).
+- **Diagnóstico preciso (prints `[PCLOSE]` em `os/utils.c`):** o `pidlist` e o nó da lista estavam PERFEITOS (`cur=0x51410c0 fp=0x50e6aa0 pid=5 next=0`); o crash era DEPOIS do `waitpid` retornar, antes do print seguinte — ou seja, no **retorno da syscall `waitpid`** (que bloqueia e chama o escalonador).
+- **Causa raiz:** a entrada da syscall Linux (`src/kernel/syscall_entry.asm`) salva os registradores do usuário num **único `static mut` global** `linux_frame` (`src/compat/linux/star.rs:51`). Quando o X bloqueia em `waitpid`, o escalonador roda o filho (sh/xkbcomp); as syscalls do filho **sobrescrevem o frame global** e o X volta com registradores errados (rip=0x7, rsp=0x23).
+- **Fix (`src/kernel/process.rs`, `src/kernel/syscall.rs`):** campos novos no PCB — `linux_frame: [usize; 16]`, `linux_user_rip`, `linux_user_rflags`, `linux_user_rsp` — com `save_linux_frame`/`restore_linux_frame`; o `scheduler()` salva o frame global no PCB do atual e restaura o do próximo antes de cada troca. Validação (`build/serial-xf-framefix.log`): Pclose completou, `[PCLOSE] after waitpid pid=5 pstat=32512`, sem crash.
+
+### ✅ xkbcomp compila o keymap — cadeia de 5 fixes (2026-12-04 05:10–05:34)
+1. **PATH ausente:** o shell executava com `envp=0`; fix `default_envp[] = {"PATH=/bin:/usr/bin", "HOME=/", "TERM=linux", NULL}` em `userland/shell/main.c`.
+2. **`setuid`/`setgid` não implementados:** o filho do `Popen` faz `setgid(getgid())`/`setuid(getuid())` e dá `_exit(127)` se falharem. Fix em `src/compat/linux/syscalls.rs`: `102|104|105|106|107|108 => 0` (single-user root; no-op).
+3. **`XKB_BIN_DIRECTORY` com caminho de build:** o X procurava o xkbcomp em `/home/hatch/workspace/ovsbk-orra/xorg-build/prefix/bin/xkbcomp`. Fix: `xorg-build/build-xserver/include/xkb-config.h:28` editado p/ `"/bin"`; `libxkb.a` recompilado e Xfbdev relinkado. (Fix definitivo de longo prazo: reconfigurar o xorg-server com `--prefix=/usr`.)
+4. **VFS não conhecia os diretórios do XKB:** `resolve_path` só conhecia `/`, `/bin`, `/dev`, `/proc`, `/etc`. Fix: índices 5–18 em `dir_path`/`resolve_path` (`/usr`, `/usr/share`, `/usr/share/X11`, `/usr/share/X11/xkb`, `compat`, `geometry`, `keycodes`, `rules`, `symbols`, `types`, `/usr/share/fonts`, `/usr/share/fonts/X11`, `/usr/share/fonts/X11/misc`, `/tmp`) + braço genérico em `dir_entries` (5..=17) listando filhos imediatos de `initramfs::FILES`.
+5. **tmpfs pequeno p/ o `.xkm`:** `TMP_MAX_SIZE` 4096 → 65536 em `src/kernel/tmpfs.rs` (o xkbcomp escreve `/tmp/server-0.xkm`, ~12 KB). Efeito colateral: o endereço do framebuffer deslocou 0xF0000 (de `0x9d6f1b8` p/ `0x9e5f1b8`).
+- **Validação (`build/serial-xf-vfs.log`):** `exit pid=5 code=0 found`, `[PCLOSE] after waitpid pid=5 pstat=0` — **xkbcomp exit 0, keymap compilado, X sem crash, sem `Fatal server error`**. Fontes PCF instaladas (`userland/fonts/misc/`, 14 arquivos + `fonts.dir` + `fonts.alias`; `-fp /usr/share/fonts/X11/misc` no comando `xfbdev`).
+
+### ⏳ Display / screendump — REGREDIU (bloqueador atual, 2026-12-04 05:34–07:00)
+- **Estado:** o X roda e compila o keymap, mas o **screendump continua no padrão da Fase 4** (919 px diferentes; 0 px pretos). O stipple `-retro` NÃO aparece na captura.
+- **Fato novo (QMP `pmemsave`, `tests/dbg-fb.py`):** a **memória do framebuffer CONTÉM o stipple** — dump em `0x9e5f1b8` (4.096.000 bytes): 767.917 px pretos / 255.973 px brancos / 110 outros (75% preto / 25% branco = o dither `-retro`). Convertido p/ PNG de verdade: `build/screen-xfbdev-stipple-fb.png` (10.564 bytes, stipple em tela cheia — prova visual de que o X desenha). Ou seja: **o X desenha no fb; o scanout/screendump do QEMU não reflete a memória**.
+- **Contradição com 02:27:** às 02:27 o screendump MOSTROU o stipple (`build/screen-xfbdev-tickonly.png`, 1.017.600 px diferentes) via `tick_hook` (200k). Depois do fix do `linux_frame`, o X passou a FICAR EM PÉ (antes crashava no Pclose) e o screendump voltou p/ Fase 4. Hipótese: com o X rodando (em loop de eventos/poll), o flush deixa de atualizar o display.
+- **Tentativas que NÃO resolveram (todas documentadas, nenhuma piorou o resto):**
+  - `tick_hook` 200k → 2M syscalls (reduzir inundação) e de volta p/ 200k.
+  - Flush do `init_thread` 5M → 100k iterações.
+  - Vazamento de descritores no `vg_cmd` (liberar `d`/`rd` no timeout) — aplicado e **revertido**: liberar no timeout é perigoso (o dispositivo pode completar depois e o descritor realocado corrompe a fila).
+  - Leitura volátil de `used.idx` no `vq_wait`/`vq_fire` (`src/drivers/virtio_gpu.rs`).
+  - Re-`SET_SCANOUT` a cada 50 flushes em `scanout_flush()` (ainda no código; inócuo).
+  - Remoção do flush do `tick_hook` (só `scheduler()`; flush fica só no `init_thread`) — hipótese de concorrência na fila virtio (tick_hook no contexto de syscall do X + init_thread, sem lock no `static mut CTRLQ`). Não resolveu.
+  - O `vq_wait timeout` persiste (6 em 90 s) e os flushes que "têm sucesso" não atualizam a tela.
+- **Pendente:** diagnosticar por que o `TRANSFER_TO_HOST_2D`+`RESOURCE_FLUSH` não atualiza o display quando o X fica em pé (fence/transfer, fila virtio, ou o QEMU com `-vga virtio` + `-display none`). Enquanto isso, a prova visual do X é o dump da memória do fb (`build/screen-xfbdev-stipple-fb.png`), não o screendump. **Não apagar** `tests/dbg-fb.py` (QMP `pmemsave` do fb) — é a ferramenta de prova até o screendump voltar.
+- **Ainda com prints `[PCLOSE]`** no `os/utils.c` do xorg-server (remover no build final) e o `[POPEN]` que caiu no `Fopen` por engano. `Xfbdev` atual: `userland/build/Xfbdev`, 12.417.672 bytes, ET_EXEC estático `-no-pie`, sem FreeType, com debug_info.
+
+### ⏳ Openbox + st — BLOQUEADO: pai user crasha no fork de 3 níveis (2026-12-04 07:00–07:35)
+- **Comando novo `xstart` no shell** (`userland/shell/main.c`): forka o Xfbdev, espera, forka o openbox (com `DISPLAY=:0` via `x_envp`), espera, forka o st. Endereços sem colisão no espaço compartilhado: shell 0x3000000 (movido de 0x2000000 — o heap do X, cap 16 MB a partir de ~0x1000000, alcançava 0x2000000; **a mudança NÃO resolveu o crash**, descartando colisão de heap), Xfbdev ET_EXEC 0x400000, openbox/st static-PIE em slots 0x10000000+.
+- **Sintoma determinístico:** `EXC vec=6 err=0x0 rip=0x0 pid=4 name=/bin/shell` (depois `pid=5` na variante com sessão), `rsp=0x10`, `rsi`/`rcx` = ponteiros de kernel (`0xa24f938`, `0xa252438`). Acontece SEMPRE após o `Pclose` do xkbcomp (exit 0), enquanto o pai está no `sleep_yield`.
+- **Isolamento (testes `bghello` e `bgbusybox`, novos no shell):** fork+execve **funciona** e o pai sobrevive com `/bin/hello` (nativo) e com `/bin/busybox` (ELF Linux, `echo`). Ou seja: o mecanismo fork+execve está OK; o problema é **específico do Xfbdev** (ELF Linux grande, que forka o próprio filho xkbcomp).
+- **Variante com sessão intermediária (tentada, não resolveu):** o shell forka uma sessão; a sessão forka X/openbox/st e sai (órfãos). O crash só mudou de pid (a sessão, pid 5, crashou igual; o shell sobreviveu esperando no waitpid). Conclusão: **qualquer processo user que é pai direto do X enquanto o X forka o xkbcomp crasha** — árvore de 3 níveis (pai → X → xkbcomp) é o gatilho.
+- **Hipóteses em aberto (não confirmadas):** (a) o save/restore do `linux_frame` no `scheduler()` assume que o frame global pertence ao processo atual — falso quando o atual é nativo (shell) e o global pertence ao X bloqueado em syscall Linux; (b) o `context_switch` salva `rdi`/`rsi` (ponteiros de PCB) nos slots de `rdi`/`rsi` do PCB — ao retomar em modo usuário, `rsi` vira ponteiro de kernel (visto no crash: `rsi=0xa24f938`); (c) corrupção do Frame na stack de kernel por troca de `kernel_stack_top` errada; (d) `remove_process`/`reap_child` durante iteração do scheduler. **Próximo passo:** instrumentar o scheduler (log de quem entra/sai + conteúdo do Frame no retorno) ou implementar CR3 por processo (separa os espaços de endereço de verdade — resolve a classe inteira de bugs de espaço compartilhado).
+- **Openbox/st continuam prontos e no initramfs** (`/bin/openbox` static-PIE 8.386.600 bytes, `/bin/st` static-PIE 2.304.400 bytes), aguardando o X ficar em pé + o fix do scheduler. st ainda precisa de pty (`/dev/ptmx`) — não implementado.
+
+### §8 — itens fechados nesta sessão
+- `linux_frame` por processo (acima); `setuid`/`setgid` (105/106) como no-op; PATH no shell; diretórios VFS do XKB; `TMP_MAX_SIZE` 64K; `dup2` p/ fd alto, `-EAGAIN` em `socket::write_to`, relógio real (`clock_gettime`/`nanosleep`), som, pty (`/dev/ptmx`), CR3 por processo / COW e `/tmp/.X11-unix` modo 1777 (o X ainda reclama no boot) continuam pendentes.
+
+### ✅ Openbox + st — BLOQUEADOR RESOLVIDO (causa raiz: `tmp_link`, 2026-12-04 ~08:00)
+- **Causa raiz (confirmada por watchpoint de hardware):** `src/kernel/tmpfs.rs::tmp_link` fazia `let (len, data) = (TMP_FILES[src].len, TMP_FILES[src].data);` — `data` é `[u8; 65536]`, um array de **64 KB copiado POR VALOR para a stack de kernel de 8 KB** do processo. O `memcpy` (`rep movsq`, rip `0x802be23`) transbordava a stack do X (pid 6) para baixo e **zerava os 8 KB inteiros da stack de kernel do pai (pid 5)** — o frame de retorno `int 0x80` (rax=0x11, RIP=0x30006d8, CS=0x1b, RFLAGS=0x206, RSP=0x401fe50) virava zeros; o `iretq` carregava RIP=0/CS=0x8 e dava `EXC vec=6 rip=0x0` em Ring 0. **NÃO era bug do scheduler, nem do `linux_frame`, nem do `context_switch`, nem CR3** — as hipóteses (a)–(d) da seção anterior estão **descartadas**. (Diagnóstico: watchpoint DR0/DR7 em `0x07004000` + `FRAME-CORRUPT` + anel de syscalls; `rdi=0x7004008`, `rsi=0x9d52c10`, `rdx=0x10000`, retorno em `tmpfs::tmp_link`.)
+- **Fix:** `tmp_link` copia direto src→dst com `copy_nonoverlapping` (ponteiros crus, sem intermediário na stack). Auditoria da mesma classe: `epoll.rs:205` (`e.data`, u64, ok); `syscall.rs` usa `&[u8]` (ok); `socket.rs` tem temporários `Endpoint::empty()` de ~4,2 KB (risco latente, abaixo de 8 KB — revisar depois).
+- **Validação (`build/serial-xstart-fixed2.log`):** o pai **sobrevive ao Pclose** (xkbcomp exit 0, `[PCLOSE] after waitpid pid=7 pstat=0`), sem EXC, sem FRAME-CORRUPT. O `sleep_yield(300000)` da sessão ainda não terminava no tempo do teste (o loop writev do X deixava cada ciclo em ~0,1 s) — ver fix do write abaixo.
+- **Instrumentação que ficou (barata e útil):** anel SCHED_TRACE (64), anel de syscalls Linux (64), snapshot do frame de retorno (topo, 40 bytes — 168 bytes dava falso positivo pelo `pushfq` do `context_switch`), guarda ZERO-OVERLAP em `anon::alloc` e no BSS do ELF, `arm_watchpoint`/`debug_status` (DR0/DR7). Ferramenta nova: `tests/dbg-xstart.py` (harness QMP do `xstart`).
+
+### ✅ Socket write bloqueante — fim do loop de writev do X (2026-12-04)
+- **Causa:** `socket::write_to` retornava **0** sem peer ou sem espaço; o X girava em `writev` (~2M syscalls/s), matando de fome o `init_thread` (flush do display) e a sessão (`sleep_yield` do `xstart`). O doc do `socket.rs` já dizia que o write deveria bloquear (yield) — o código contradizia o design. (Pipes são sockets AF_UNIX aqui, então o `popen` do xkbcomp também usa esse caminho.)
+- **Fix (`src/kernel/syscall.rs::do_write`, ramo FD_SOCKET):** espelha o `read` de socket — loop: escreve; se `n>0` retorna; se o peer morreu (`!peer_alive`) retorna **EPIPE (-32)**; senão **cede a CPU** (`scheduler()`) até haver espaço. **Não** retorna `-EAGAIN` (o X usa sockets bloqueantes; o `-EAGAIN` corrompia o heap do musl — revertido em 2026-12-04) e o kernel não tem `O_NONBLOCK`. Validação: X não trava (xkbcomp exit 0, Pclose ok) e não gira mais em writev.
+
+### ⏳ Display / screendump — diagnóstico profundo, AINDA ABERTO (2026-12-04)
+- **Ferramenta nova:** `tests/dbg-vq.py` (lê endereços do `nm` a cada run; boota, roda `xfbdev`, espera o timeout e despeja a fila virtio + fb + screendump via QMP `pmemsave`).
+- **Fatos (evidência dura):** fb (`SCANOUT_PIXELS`, endereço lido do `nm`) contém o stipple (767.914 pretos / 255.972 brancos); o dispositivo **completa** comandos (used.idx avança; used ring `len=24` = resposta CtrlHdr válida); o screendump continua Fase 4. Os "PNGs" são na verdade **PPM (P6)** — este QEMU não tem libpng, então `screendump` grava PPM com extensão `.png` (o PIL lê igual). GB/wallpaper/02:27 são screendumps reais e DID atualizar o display — via flush explícito (`FBIOPAN_DISPLAY` do wallpaper) ou `tick_hook` (02:27, X crashado).
+- **Bugs reais encontrados e corrigidos no virtqueue (`src/drivers/virtio_gpu.rs`):**
+  - `vg_cmd` não conferia se a completion era do comando postado (`wid == d`): completion tardia de timeout anterior era confundida com a atual e liberava descritores ainda em uso → agora descarta completion velha e espera a própria.
+  - Free-list corrompida: `vq_alloc_desc` devolvia `rd=16777215 (0x00FFFFFF)` (valor de pixel branco) e depois `d==rd==0` (double-free: o 0 aparecia duas vezes na lista; `rdesc` sobrescrevia o `desc`, `next=0` self-loop). Fixes: validar id da free-list (`[0, size)`, conta `FREE_CORRUPT`), inicializar free-stack com `-1` (slot nunca usado é inválido), rejeitar push duplicado no `vq_free_desc`, failsafe `d==rd` no `vg_cmd`. Resultado: **next inválido = 0** (antes `next=0xFFFF` travava a fila).
+  - `vq_wait` girava 50M vezes sem ceder a CPU (atrasava o main loop do QEMU sob TCG) → agora gira em rodadas de 50k e cede (`scheduler()`) entre elas, só se `sched_active()` (novo flag em `process.rs`, setado no `enter_userland`; no `init` não cede — o boot não tem para onde trocar).
+  - `scanout_flush` com buffers **estáticos** (antes: locais na stack da syscall) e sem `FLAG_FENCE` (teste: fence é p/ 3D/virgl; 2D pode ser adiado) — nenhum dos dois resolveu o travamento.
+  - Flush movido de volta p/ o `tick_hook` (contexto de syscall, que funcionava em 02:27) e removido do `init_thread`, com `try_lock` (`FLUSH_BUSY` + guarda RAII) contra a concorrência que motivou a remoção anterior.
+  - `tests/dbg-fb.py`: `FB_PHYS` estava defasado (`0x9E5F1B8` de build antigo; o endereço real muda a cada build — ler do `nm` ou do `[VESA] buf=`).
+- **Estado atual:** descritores válidos, sem corrupção, mas o **TRANSFER trava**: ~5 flushes completam (18 comandos), o 6º TRANSFER (comando 19) fica pendente (`avail=19, used=18`) e o `vq_wait` dá timeout — mesmo com cadeia válida, buffer estático, sem fence e com yields. **Correlação forte: o TRANSFER travado é postado imediatamente após o `Pclose` do xkbcomp** (`[PCLOSE] freeing ... pid=5` → `[VG] cmd ... TRANSFER` → timeout). Hipótese em aberto: o `Pclose`/`waitpid`/`remove_process` (ou algo no ciclo de vida do X após o keymap) deixa o dispositivo/fila num estado em que o próximo TRANSFER não é processado. Não é fence, stack, descritor, nem timeout curto. **Próximo passo:** isolar se o travamento some sem o `xkbcomp`/`Pclose` (X sem keymap) ou com flush só via ioctl explícito após o Pclose; se confirmado, instrumentar o `remove_process`/dispositivo nesse ponto. Até lá, a prova visual do X continua sendo o dump do fb, não o screendump.
+
+### 🆕 Fase 7 — Aceleração de vídeo (virtio-gpu virgl + DRM + Mesa) — REGISTRADA (2026-12-04 06:03, usuário)
+- **Pedido do usuário (vai p/ a escola; quer tudo terminado ao voltar):** criar a fase nova DEPOIS das atuais, com virgl (`VIRTIO_GPU_F_VIRGL`, `CTX_CREATE`, `RESOURCE_CREATE_3D`, `SUBMIT_3D`) + DRM mínimo no kernel (`/dev/dri/card0`, ioctls GEM/dma-buf/fence/KMS) + Mesa com driver virgl no userland, QEMU com `virtio-gpu-gl-pci`. Numeração seguinte à Fase 6/§8 (não renumerar as prontas). Ver Reboot.md §6 (Fase 7) p/ o critério de pronto no QEMU.
+- **Ordem e commits (exata, do usuário):** (a) terminar as fases atuais (display, Openbox+st, §8, organização); (b) COMMIT na main + PUSH (kernel OvsbK, O.S. OvsbOs, separados) e AVISAR o usuário; (c) SÓ DEPOIS desse commit, começar a Fase 7 direto, SEM avisar o início; (d) ao terminar a Fase 7, OUTRO COMMIT + PUSH e avisar de novo. Sem push no meio de fase. Se o push falhar por acesso, documentar o erro exato.
+- **Contexto:** o Redondo NÃO tinha aceleração (só 2D; branch `virgl/20261016-1138` existe na branch C mas só o nome não prova driver funcionando). O Mesa espera `/dev/dri/card0` com DRM/KMS, GEM, dma-buf, fences e driver virtio-gpu DRM — o ORRA hoje só tem `/dev/fb0` 2D. O fallback em software (llvmpipe/swrast) é mais próximo, mas ainda precisa de mais §8 (libs dinâmicas, threads, `/dev/dri` ou GBM em software).
+- **Tobu Tobu Girl:** continua PAUSADO aguardando autorização explícita — NÃO compilar/copiar.
+
+### ✅ Display — virtqueue robusto + fail-fast (2026-12-04, continua aberto)
+- **Bugs reais corrigidos no virtqueue (`src/drivers/virtio_gpu.rs`):** `vg_cmd` agora confere `wid == d` (descarta completion tardia); `vq_alloc_desc` valida o id da free-list (`FREE_CORRUPT`); free-stack inicia em `-1`; `vq_free_desc` rejeita push duplicado (fim do `d==rd` / `next=0xFFFF`); failsafe `d==rd`; `vq_wait` em rodadas com yield (só se `sched_active()`); `scanout_flush` com buffers estáticos, sem fence, com `try_lock` (`FLUSH_BUSY`); flush de volta no `tick_hook` (não no `init_thread`).
+- **`vq_wait` fail-fast (100 rodadas):** o timeout de 2000 rodadas queimava 2000 yields e deixava o sistema lento (o `sleep_yield` do `xstart` não terminava em 120 s). Agora falha rápido; o sistema ficou responsivo.
+- **Ainda aberto:** o TRANSFER trava após o Pclose (comando 19, `avail=19, used=18`) e TODOS os flushes seguintes também travam (a fila morre atrás do comando 19; descritores vazam 2 por timeout — em 256, esgota após ~128). A prova visual continua sendo o dump do fb (`pmemsave`), não o screendump. Correlação forte com o Pclose, causa raiz ainda não isolada.
+- **Ferramentas:** `tests/dbg-vq.py` (fila+fb+screendump), `tests/dbg-desktop.py` (novo: roda `xstart` e despeja o fb + screendump), `tests/dbg-xstart.py`. Os "PNGs" do QEMU são PPM (P6) — sem libpng neste QEMU.
+
+### ✅ Openbox + st — RODANDO (2026-12-04)
+- **ET_EXEC estático (`-no-pie`):** openbox e st eram static-PIE (ET_DYN) e giravam sem syscalls (auto-relocação do musl). Rebuildados como ET_EXEC estático: o libtool engolia o `-static` — fix com `-all-static` (openbox) e ordem de libs (st). `file` confirma "statically linked".
+- **Colisão de endereço (bug real):** openbox/st/Xfbdev todos ET_EXEC em `0x400000` — o openbox sobrescrevia o código do X (EXC vec=6 rip=0x63020a no X). Fix: relink com `-Wl,-Ttext-segment=0x10000000` (openbox) e `0x20000000` (st). (`-Ttext` sozinho NÃO move o 1º LOAD.)
+- **`xstart`:** `sleep_yield` reduzido (300000/100000 → 5000/2000; ~250 yields/s sob TCG). `HOME=/tmp` no `x_envp` (o openbox usava `/.cache/openbox`, FS somente-leitura).
+- **Validação (`build/desktop3-fb.png`, `build/serial-xstart-reloc.log`):** `desktop iniciado (X + openbox + st, orfaos)`, sem EXC. O st desenha texto no fb e o terminal é funcional: teclado → X → st → pty → shell `ovsb` → `unknown command (try help)` + novo prompt (`echo hi` não é builtin do shell ovsb). A janela do st é pequena (texto em x 0–219, y 0–99) e a **barra de título do openbox ainda não foi confirmada visualmente** — pendência menor.
+
+### ✅ /tmp/.X11-unix modo 1777 — RESOLVIDO (causa raiz: chmod)
+- **Causa raiz (libXtrans `trans_mkdir`):** `lstat` → ENOENT → `mkdir(01777)` → **`chmod(01777)`** → o kernel não implementava `chmod` (syscall 90, -ENOSYS) → o X imprimia o erro. Não era o stat/modo.
+- **Fix:** `chmod` (90), `fchmod` (91), `fchmodat` (268) implementados (`src/compat/linux/syscalls.rs` + `tmp_chmod_dir` em `tmpfs.rs`); registro de diretórios do tmpfs (`tmp_mkdir`/`tmp_lookup_dir`, modo 01777 no stat/statx); `mkdirat` resolve caminho relativo contra dirfd; `open("/tmp")` com sock=18 (antes 0=raiz). Erro sumiu do log.
+
+### ✅ pty /dev/ptmx — IMPLEMENTADO (2026-12-04)
+- Novo `src/kernel/pty.rs`: par de endpoints de socket cruzados (como o pipe). `open("/dev/ptmx")` cria o par (master FD_PTY_MASTER=12); `TIOCGPTN` (0x80045430) devolve N; `TIOCSPTLCK` (0x40045431) no-op; `open("/dev/pts/N")` devolve o slave (FD_PTY_SLAVE=13); `TIOCSCTTY` no-op; `TCGETS/TCSETS` com termios padrão; `TIOCGWINSZ` 24x80. Read/write/poll bloqueantes (como socket); `dup`/`fork` com refcount; `close` do master destrói o pty (slave vê EOF). Validado: o st abre o pty, o shell roda nele e o teclado/resposta fluem.
+
+### ✅ dup2 p/ fd alto — FD_STD (2026-12-04)
+- Novo kind `FD_STD=14` (`src/kernel/process.rs`): fds 0/1/2 nascem como FD_STD com `sock` = o número do fd. `dup2(1,10)` herda o kind e o `do_write`/`do_read` despacham pelo `sock` (stdout/stderr → serial; stdin → teclado). Antes o dup copiava FD_NONE e o write no fd alto dava EBADF.
+
+### §8 — estado atual
+- Fechados: `linux_frame` por processo; `setuid/setgid` no-op; PATH; VFS XKB; `TMP_MAX_SIZE` 64K; `dup2` (FD_STD); `chmod`/`fchmod`/`fchmodat`; `pty` (`/dev/ptmx`); modo 1777 de `/tmp/.X11-unix`; write de socket bloqueante; `ET_DYN` contornado (openbox/st como ET_EXEC — o spin do ld-musl/static-PIE continua sem causa isolada, mas não bloqueia mais nada).
+- Pendentes: relógio real (`clock_gettime`/`nanosleep` retornam 0 — IRQ0/PIT mascarado; exige PIT + handler + contador de ticks); som (sem driver de áudio — documentado, não fingido); `write_to` -EAGAIN (não usar — quebra o X); ash interativo após DSR (pendência conhecida); barra de título do openbox (ver acima); display/screendump (ver acima).
+- **Tobu Tobu Girl:** continua PAUSADO aguardando autorização explícita — NÃO compilar/copiar.
+
+### 🗂️ Organização do repo (2026-12-04)
+- `t_multiboot.asm` movido p/ `src/boot/t_multiboot.asm`.
+- `.gitignore` expandido (build/, target/, *.iso, *.log, tarballs, tmp-dl/, xorg-build/apkdl|prefix/). `userland/build/` NÃO é ignorado por inteiro: os binários sem extensão (Xfbdev, xkbcomp, openbox, st, busybox) são vendored e obrigatórios (o initramfs os embute via `include_bytes!`); só os `*.elf` gerados por `make -C userland` são ignorados. O mesmo vale p/ `userland/fonts/` (PCF).
+- `README.md` criado (build/teste + árvore). Arquivos sem extensão restantes são só dados (xkeyboard-config, binários vendored).
+- **Atenção p/ o push:** este workspace tem UM remote (`origin` = `Bugs-Appettit-inc/OvsbK`) mas contém kernel + OS juntos. O pedido é kernel → OvsbK e OS → OvsbOs (repositórios separados) — a divisão dos commits/branches entre os dois repos ainda precisa ser definida antes do push (não há remote OvsbOs configurado aqui).

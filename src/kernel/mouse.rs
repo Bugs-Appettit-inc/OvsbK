@@ -217,6 +217,12 @@ impl Mouse {
         }
     }
 
+    /// Ha byte cru no buffer?
+    pub fn raw_available(&self) -> bool {
+        let m = self.inner.lock();
+        m.raw_head != m.raw_tail
+    }
+
     /// Remove um byte cru do buffer; `None` quando vazio.
     pub fn read_raw(&self) -> Option<u8> {
         let mut m = self.inner.lock();

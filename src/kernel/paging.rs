@@ -117,3 +117,91 @@ pub fn verify_page_tables() -> bool {
 pub fn range_is_mapped(start: usize, end: usize) -> bool {
     start < end && is_page_aligned(start) && is_in_identity_map(end)
 }
+
+/// Tabela PD extra (4 KiB, alinhada) para mapear um segundo bloco de 1 GB
+/// alem do mapa identidade do bootstrap (ex.: framebuffer VBE em
+/// 0xE0000000, PDP indice 3). Uma unica tabela extra: so um bloco de
+/// 1 GB alem do primeiro e suportado por vez (suficiente para o fb).
+#[repr(C, align(4096))]
+struct AlignedTable([u64; 512]);
+
+static mut PD_HIGH: AlignedTable = AlignedTable([0; 512]);
+
+fn invlpg(va: usize) {
+    unsafe {
+        asm!("invlpg [{}]", in(reg) va, options(nostack, preserves_flags));
+    }
+}
+
+fn reload_cr3() {
+    unsafe {
+        let cr3: u64;
+        asm!("mov {}, cr3", out(reg) cr3, options(nomem, nostack, preserves_flags));
+        asm!("mov cr3, {}", in(reg) cr3, options(nostack, preserves_flags));
+    }
+}
+
+/// Mapeia `len` bytes a partir de `va_start` (identidade, VA==PA), em
+/// paginas de 2 MB com flags Present|RW|User|PS (0x87). Usado para o
+/// framebuffer VBE, que vive acima de 1 GB. Retorna false se o intervalo
+/// nao estiver alinhado a 2 MB ou precisar de um bloco de 1 GB sem PD
+/// (so o PDP indice 3 tem PD_HIGH; o indice 0 ja existe no bootstrap).
+pub fn map_2mb_range(va_start: usize, len: usize) -> bool {
+    const PAGE_2MB: usize = 0x20_0000;
+    if va_start & (PAGE_2MB - 1) != 0 || len == 0 || len & (PAGE_2MB - 1) != 0 {
+        return false;
+    }
+    let pdp_idx = (va_start >> 30) & 0x1FF;
+    if pdp_idx != 0 && pdp_idx != 3 {
+        return false;
+    }
+    if pdp_idx == 3 {
+        let pdp = pdp_table_addr() as *mut u64;
+        let pd_high = core::ptr::addr_of!(PD_HIGH) as usize;
+        unsafe {
+            if *pdp.add(3) == 0 {
+                *pdp.add(3) = (pd_high as u64) | 0x07;
+            }
+        }
+    }
+    let mut va = va_start;
+    let end = va_start + len;
+    while va < end {
+        let pd_idx = (va >> 21) & 0x1FF;
+        let entry = (va as u64) | PTE_PRESENT | PTE_RW | PTE_USER | PTE_PS;
+        unsafe {
+            if pdp_idx == 0 {
+                let pd = pd_table_addr() as *mut u64;
+                *pd.add(pd_idx) = entry;
+            } else {
+                PD_HIGH.0[pd_idx] = entry;
+            }
+        }
+        invlpg(va);
+        va += PAGE_2MB;
+    }
+    reload_cr3();
+    true
+}
+
+/// Janela MMIO do Redondo (virtio_gpu.c `map_mmio`): mapeia 4 MB de MMIO
+/// fisico (ex.: BAR do virtio-gpu, acima de 1 GB) nas entradas 510/511 da
+/// PD do primeiro GB, VA 0x3FC00000. Retorna a VA correspondente a `phys`,
+/// ou `phys` direto se ele ja estiver abaixo de 1 GB (identidade).
+pub fn map_mmio_window(phys: u64) -> u64 {
+    const MMIO_WINDOW_VA: u64 = 0x3FC0_0000;
+    if phys == 0 {
+        return 0;
+    }
+    if phys < 0x4000_0000 {
+        return phys;
+    }
+    let base = phys & !0x1F_FFFFu64;
+    unsafe {
+        let pd = pd_table_addr() as *mut u64;
+        *pd.add(510) = base | 0x83; // Present|RW|PS, kernel-only
+        *pd.add(511) = (base + 0x20_0000) | 0x83;
+    }
+    invlpg((MMIO_WINDOW_VA + (phys - base)) as usize);
+    MMIO_WINDOW_VA + (phys & 0x1F_FFFF)
+}

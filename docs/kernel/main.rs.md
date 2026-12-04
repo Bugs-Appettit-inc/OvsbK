@@ -2,7 +2,7 @@
 
 **Caminho do Código:** `src/kernel/main.rs`
 **Linguagem:** Rust (`#![no_std]`, `#![no_main]`)
-**Depende de:** [boot.asm](../boot/boot.asm.md) (chama `kmain` e `serial_putchar`), [linker.ld](../boot/linker.ld.md), [build.rs](../build.rs.md), [memory.rs](memory.rs.md), [paging.rs](paging.rs.md), [mouse.rs](mouse.rs.md)
+**Depende de:** [boot.asm](../boot/boot.asm.md) (chama `kmain` e `serial_putchar`), [linker.ld](../boot/linker.ld.md), [build.rs](../build.rs.md), [memory.rs](memory.rs.md), [paging.rs](paging.rs.md), [mouse.rs](mouse.rs.md), [process.rs](process.rs.md), [idt.rs](idt.rs.md), [tss.rs](tss.rs.md), [syscall.rs](syscall.rs.md), [keyboard.rs](keyboard.rs.md), [user_test.rs](user_test.rs.md), [star.rs](../compat/linux/star.rs.md)
 **É dependência de:** GRUB (Multiboot2), `build/kernel.elf` via `Makefile`
 
 ## 📌 Responsabilidade
@@ -44,3 +44,20 @@
   `Hello World - OvsbOS ORRA (Rust kernel)`,
   `Fase 2 - paginas: OK, heap mapeado: OK`,
   `Fase 2 OK - heap OK (Box::new(42) @ 0x...)`, e as linhas do `Mouse:`.
+- **Fase 3 (2026-12-03, validada no QEMU)**: após o selftest do mouse, o
+  `kmain` inicializa processos, cria as threads init (PID 1) e child
+  (PID 2), chama `tss::init()`, `idt::init()`, `star::init()` e
+  `keyboard::keyboard_init()`, imprime `Fase 3 - IDT/TSS/syscall OK` e
+  entra no Ring 3 com o processo de teste (`enter_userland`). Saída do
+  teste: `Fase 3 - syscall write OK`, `Fase 3 - EFAULT OK (buf=1 -> -14)`,
+  `Fase 3 - linux syscall OK`, `exit pid=3 code=0 found` — depois as
+  threads I1/C2 alternam para sempre (round-robin). Ver
+  `build/serial-fase3.log`.
+- As threads I1/C2 imprimem a cada 100.000 iterações (como no Redondo) e
+  o loop é rápido: ~420 KB de serial em 15 s de QEMU. É o comportamento
+  esperado, mas deixa os logs grandes — um dia o módulo pode subir para
+  10.000.000.
+
+## Fase 4 — drivers no kmain
+- Depois de `idt::init()`: `pic::init()`, `ps2_mouse::mouse_init()` (log `Fase 4 - mouse PS/2: OK/ausente`), `vesa::init(mb_info)` (log `Fase 4 - framebuffer: OK/FALHA` + `draw_test_pattern()`).
+- As threads init/child chamam `ps2_mouse::poll_hw()` a cada ciclo e a init loga os contadores de IRQ + posicao do mouse a cada 1.000.000 de iteracoes.
