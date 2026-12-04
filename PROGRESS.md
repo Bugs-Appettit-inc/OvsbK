@@ -505,3 +505,14 @@ Trabalho noturno (usuário dormindo). Resumo do que mudou de 02:00 a ~03:00 UTC:
 - `.gitignore` expandido (build/, target/, *.iso, *.log, tarballs, tmp-dl/, xorg-build/apkdl|prefix/). `userland/build/` NÃO é ignorado por inteiro: os binários sem extensão (Xfbdev, xkbcomp, openbox, st, busybox) são vendored e obrigatórios (o initramfs os embute via `include_bytes!`); só os `*.elf` gerados por `make -C userland` são ignorados. O mesmo vale p/ `userland/fonts/` (PCF).
 - `README.md` criado (build/teste + árvore). Arquivos sem extensão restantes são só dados (xkeyboard-config, binários vendored).
 - **Atenção p/ o push:** este workspace tem UM remote (`origin` = `Bugs-Appettit-inc/OvsbK`) mas contém kernel + OS juntos. O pedido é kernel → OvsbK e OS → OvsbOs (repositórios separados) — a divisão dos commits/branches entre os dois repos ainda precisa ser definida antes do push (não há remote OvsbOs configurado aqui).
+
+### 📦 Commit + push (Stage A) — COMMITS LOCAIS PRONTOS, PUSH BLOQUEADO (2026-12-04)
+- **Commits locais (main, árvore limpa):**
+  - `c932f83` — kernel: Fase 5, Fase 6 (Xfbdev/Openbox/st, pty, chmod, FD_STD, tmp_link, virtqueue) e Fase 7 registrada.
+  - `4efa8d1` — os: userland, X11 real, Game Boy, PNG, testes QMP e prints.
+- **Push BLOQUEADO por autenticação (não forçado, conforme a tarefa):**
+  - `git push origin c932f83:main` → `fatal: could not read Username for 'https://github.com': No such device or address`.
+  - Causa: o remote é HTTPS e não há credencial git configurada (nem helper, nem terminal interativo p/ pedir usuário/senha). O conector GitHub (MCP/API) não autentica o `git push` HTTPS.
+  - Para completar: o usuário (ou o agente principal) precisa configurar a autenticação (ex.: `gh auth login`, ou trocar o remote p/ SSH `git@github.com:Bugs-Appettit-inc/OvsbK.git` com chave, ou um credential helper com token) e rodar `git push origin main`.
+- **Divisão OvsbK/OvsbOs:** este workspace tem UM remote (`origin` = OvsbK) e mistura kernel+OS. O plano era `c932f83` → OvsbK e `4efa8d1` → OvsbOs, mas não há remote OvsbOs configurado aqui. O push do OS p/ o OvsbOs precisa do remote (`git remote add ovsbos https://github.com/Bugs-Appettit-inc/OvsbOs.git`) + a mesma autenticação. Não empurrar o commit do OS p/ o OvsbK (levaria arquivos do OS p/ o repo do kernel).
+- **Fase 7 (Stage B) NÃO iniciada:** conforme a ordem do usuário, a Fase 7 só começa DEPOIS do commit+push das fases atuais. Como o push está bloqueado por autenticação, a Fase 7 aguarda a confirmação do push.
