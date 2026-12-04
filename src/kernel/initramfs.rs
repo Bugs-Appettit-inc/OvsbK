@@ -58,6 +58,29 @@ pub static FILES: &[InitFile] = &[
         data: include_bytes!("../../userland/build/phdr-test"),
     },
     InitFile {
+        path: "/bin/xinfo",
+        // Diagnostico X11: lista a arvore de janelas e verifica o WM
+        // (openbox) — p/ investigar a falta de janela decorada.
+        data: include_bytes!("../../userland/build/xinfo"),
+    },
+    InitFile {
+        path: "/bin/socktest",
+        // Sonda crua do socket do X (sem libX11).
+        data: include_bytes!("../../userland/build/socktest"),
+    },
+    InitFile {
+        path: "/bin/ptytest",
+        // Diagnostico do openpty() do st (o st morre com ENOTTY).
+        data: include_bytes!("../../userland/build/ptytest"),
+    },
+    InitFile {
+        path: "/etc/passwd",
+        // Minimo p/ getpwuid(0): o st (execsh) e o ash chamam
+        // getpwuid(getuid()) e morrem sem ele ("getpwuid: No such
+        // file or directory"). Fonte: userland/passwd.txt.
+        data: include_bytes!("../../userland/passwd.txt"),
+    },
+    InitFile {
         path: "/bin/x11",
         data: include_bytes!("../../userland/build/x11.elf"),
     },
@@ -151,6 +174,21 @@ pub static FILES: &[InitFile] = &[
         path: "/usr/share/fonts/X11/misc/fonts.alias",
         data: include_bytes!("../../userland/fonts/misc/fonts.alias"),
     },
+    // Fontes TrueType DejaVu (do host, /usr/share/fonts/truetype/dejavu/)
+    // em /usr/share/fonts/truetype/: o fontconfig do fvwm (Xft) procura
+    // fontes em /usr/share/fonts; sem TTF, o `DefaultFont
+    // "xft:DejaVu Sans:..."` da config do fvwm nao casava com nada e a
+    // barra de titulo ficava sem texto. "DejaVu Sans" e a familia real
+    // do arquivo (o alias "Sans" precisaria do /etc/fonts/conf.d, que
+    // nao existe no initramfs). Fonte: userland/fonts/truetype/.
+    InitFile {
+        path: "/usr/share/fonts/truetype/DejaVuSans.ttf",
+        data: include_bytes!("../../userland/fonts/truetype/DejaVuSans.ttf"),
+    },
+    InitFile {
+        path: "/usr/share/fonts/truetype/DejaVuSans-Bold.ttf",
+        data: include_bytes!("../../userland/fonts/truetype/DejaVuSans-Bold.ttf"),
+    },
     InitFile {
         path: "/bin/openbox",
         // Openbox REAL 3.6.1 (musl estatico, ET_EXEC, -no-pie, stripped,
@@ -160,10 +198,54 @@ pub static FILES: &[InitFile] = &[
         // glib + libxml2, tudo estatico, sem LTO). Fonte:
         // xorg-build/src/openbox-3.6.1/ (autotools, --disable-xrandr
         // --disable-startup-notification --disable-session-management).
-        // BLOQUEADO: so roda quando o X ficar em pe — hoje qualquer
-        // filho de processo Linux sobrescreve o pai (um unico pml4
-        // global; falta CR3 por processo). Ver PROGRESS.md.
         data: include_bytes!("../../userland/build/openbox"),
+    },
+    InitFile {
+        path: "/bin/fvwm",
+        // fvwm REAL 2.6.9 (musl estatico, ET_EXEC, -no-pie, stripped,
+        // 3,3 MB, base 0x32000000), compilado fora em 2026-12-04 com
+        // a pilha do sysroot (libX11/libXft/freetype/fontconfig +
+        // libXt/libSM/libICE, compilados p/ o sysroot p/ o fvwm).
+        // WM alternativo ao Openbox: nao usa pango (usa Xft/freetype),
+        // entao desvia da thread do pango/fontconfig do openbox,
+        // suspeita de corromper o heap do X no espaco compartilhado.
+        // Fonte: xorg-build/src/fvwm-2.6.9/ (autotools, --disable-nls
+        // --disable-sm --disable-rsvg --disable-bidi --disable-perllib
+        // --without-readline; modulos nao compilados — so o binario
+        // principal; FvwmAnimate falha no link por ordem de libs).
+        data: include_bytes!("../../userland/build/fvwm"),
+    },
+    InitFile {
+        path: "/usr/share/fvwm/config",
+        // Config minima do fvwm (so decoracao, sem modulos): barra de
+        // titulo + borda + botoes, foco por clique, janela no centro.
+        // Fonte: userland/fvwm-config.txt.
+        data: include_bytes!("../../userland/fvwm-config.txt"),
+    },
+    InitFile {
+        path: "/usr/share/fvwm/ConfigFvwmDefaults",
+        // Defaults do fvwm (estilos, cores, botoes da barra de titulo):
+        // o fvwm le este arquivo ao iniciar e sem ele os estilos
+        // padrao nao carregam. Fonte: xorg-build/src/fvwm-2.6.9/fvwm/.
+        data: include_bytes!("../../xorg-build/src/fvwm-2.6.9/fvwm/ConfigFvwmDefaults"),
+    },
+    InitFile {
+        path: "/usr/share/themes/Clearlooks/openbox-3/themerc",
+        // Tema do Openbox: sem ele o openbox morre em "Unable to load
+        // a theme" (RrThemeNew retorna NULL e ele sai com code 1 —
+        // 2026-12-04). Procurado em $XDG_DATA_DIRS/themes (default
+        // /usr/share). Fonte: xorg-build/src/openbox-3.6.1/themes/.
+        data: include_bytes!(
+            "../../xorg-build/src/openbox-3.6.1/themes/Clearlooks/openbox-3/themerc"
+        ),
+    },
+    InitFile {
+        path: "/etc/xdg/openbox/rc.xml",
+        // Config do Openbox (default de fabrica): sem ele usa "simple
+        // defaults" (funciona, mas sem tema/rc explicito). Procurado
+        // em $XDG_CONFIG_DIRS/openbox/rc.xml (default /etc/xdg).
+        // Fonte: xorg-build/src/openbox-3.6.1/data/rc.xml.
+        data: include_bytes!("../../xorg-build/src/openbox-3.6.1/data/rc.xml"),
     },
     InitFile {
         path: "/bin/st",

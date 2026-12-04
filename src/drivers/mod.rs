@@ -9,6 +9,7 @@
 
 pub mod pci;
 pub mod pic;
+pub mod pit;
 pub mod ps2_mouse;
 pub mod vesa;
 pub mod virtio_gpu;

@@ -33,7 +33,7 @@
 //
 // O que NAO existe (retorna -ENOSYS, documentado em Reboot.md §8):
 //   threads (clone com CLONE_VM), escrita em arquivos, /proc alem de
-//   self/exe, sinais de verdade, relogio real (nanosleep retorna 0).
+//   self/exe, sinais de verdade.
 //
 // **Caminho do Codigo:** `src/compat/linux/syscalls.rs`
 // **Depende de:** [star.rs](star.rs.md) (frame/alvo do execve, FS_BASE),
@@ -96,8 +96,44 @@ fn w64(buf: usize, off: usize, v: u64) {
         *((buf + off) as *mut u64) = v;
     }
 }
+fn r16(buf: usize, off: usize) -> u16 {
+    unsafe { *((buf + off) as *const u16) }
+}
 fn r32(buf: usize, off: usize) -> u32 {
     unsafe { *((buf + off) as *const u32) }
+}
+fn r64(buf: usize, off: usize) -> u64 {
+    unsafe { *((buf + off) as *const u64) }
+}
+
+/// Le um `struct timespec` do userland e devolve os nanosegundos.
+/// None se o ponteiro for invalido ou o valor for invalido
+/// (seg < 0 ou nsec fora de [0, 1e9)) — o chamador vira EINVAL.
+fn read_timespec_ns(ptr: usize) -> Option<u64> {
+    if ptr == 0 || !syscall::user_range_ok(ptr, 16) {
+        return None;
+    }
+    let sec = unsafe { *(ptr as *const i64) };
+    let nsec = unsafe { *((ptr + 8) as *const i64) };
+    if sec < 0 || nsec < 0 || nsec >= 1_000_000_000 {
+        return None;
+    }
+    Some((sec as u128 * 1_000_000_000u128 + nsec as u128).min(u64::MAX as u128) as u64)
+}
+
+/// Espera (cedendo a CPU ao escalonador) ate o relogio chegar ao
+/// deadline (ns desde o boot). Os IRQs do PIT continuam chegando
+/// durante a syscall (IF=1 no caminho `syscall`), entao os ticks
+/// avancam mesmo quando so este processo esta rodando.
+fn sleep_until_ns(deadline: u64) {
+    loop {
+        if crate::drivers::pit::now_ns() >= deadline {
+            return;
+        }
+        unsafe {
+            crate::process::scheduler();
+        }
+    }
 }
 fn w_bytes(buf: usize, off: usize, data: &[u8]) {
     unsafe {
@@ -1172,6 +1208,14 @@ fn do_getdents64(fd: usize, buf: usize, count: usize) -> u64 {
 /// TCSETS/TIOCSPGRP sao aceitos e ignorados (nao ha TTY de verdade —
 /// o stdin e canonico no kernel, ver syscall::do_read).
 fn do_ioctl_linux(fd: usize, cmd: usize, arg: usize) -> u64 {
+    // O request do ioctl e um `unsigned int` de 32 bits (ABI Linux):
+    // o wrapper ioctl() do musl faz movslq (estende com sinal) no
+    // request, entao um comando com o bit 31 ligado (ex.: TIOCGPTN
+    // 0x80045430) chega aqui como 0xffffffff80045430. Comparar o cmd
+    // de 64 bits com as constantes de 32 bits falharia (bug real:
+    // openpty() do musl -> ENOTTY, e o st morria). Mascara p/ 32 bits
+    // na entrada — vale p/ todos os ioctls abaixo (pty, fb, drm, tty).
+    let cmd = cmd as u32 as usize;
     let entry = match unsafe { process::fd_get(fd) } {
         Some(e) => e,
         None => {
@@ -1188,6 +1232,17 @@ fn do_ioctl_linux(fd: usize, cmd: usize, arg: usize) -> u64 {
     if entry.kind as usize == process::FD_DRI {
         return crate::drm::ioctl_drm(entry.sock as usize, cmd, arg);
     }
+    // FIONBIO (0x5421): poe/tira O_NONBLOCK num socket. O libxtrans do
+    // X usa p/ os sockets dos clientes; sem isso o read bloqueava para
+    // sempre e o servidor nao aceitava novos clientes (2026-12-04).
+    if entry.kind as usize == process::FD_SOCKET && cmd == 0x5421 {
+        if arg == 0 || !syscall::user_range_ok(arg, 4) {
+            return errno(-14);
+        }
+        let on = unsafe { *(arg as *const u32) } != 0;
+        unsafe { process::fd_set_nonblock(fd, on); }
+        return 0;
+    }
     if entry.kind as usize == process::FD_TTY {
         return ioctl_vt_linux(cmd, arg);
     }
@@ -1195,7 +1250,7 @@ fn do_ioctl_linux(fd: usize, cmd: usize, arg: usize) -> u64 {
         return ioctl_pty_master(entry.sock as usize, cmd, arg);
     }
     if entry.kind as usize == process::FD_PTY_SLAVE {
-        return ioctl_pty_slave(cmd, arg);
+        return ioctl_pty_slave(entry.sock as usize, cmd, arg);
     }
     if fd <= 2 || entry.kind as usize == process::FD_FILE {
         return ioctl_tty(fd, cmd, arg);
@@ -1208,6 +1263,8 @@ fn do_ioctl_linux(fd: usize, cmd: usize, arg: usize) -> u64 {
 fn ioctl_pty_master(master_ep: usize, cmd: usize, arg: usize) -> u64 {
     const TIOCGPTN: usize = 0x80045430;
     const TIOCSPTLCK: usize = 0x40045431;
+    const TIOCGWINSZ: usize = 0x5413;
+    const TIOCSWINSZ: usize = 0x5414;
     match cmd {
         TIOCGPTN => {
             let n = match crate::pty::pty_num_for_master(master_ep) {
@@ -1220,13 +1277,31 @@ fn ioctl_pty_master(master_ep: usize, cmd: usize, arg: usize) -> u64 {
             0
         }
         TIOCSPTLCK => 0, // unlock: o pty ja nasce desbloqueado
+        // O st poe o tamanho da janela do terminal no master
+        // (ttyresize); o shell le no slave via TIOCGWINSZ.
+        TIOCSWINSZ => {
+            if arg != 0 && syscall::user_range_ok(arg, 8) {
+                crate::pty::pty_set_winsize(master_ep, r16(arg, 0), r16(arg, 2));
+            }
+            0
+        }
+        TIOCGWINSZ => {
+            if arg != 0 && syscall::user_range_ok(arg, 8) {
+                let (rows, cols) = crate::pty::pty_winsize(master_ep);
+                w16(arg, 0, rows);
+                w16(arg, 2, cols);
+                w16(arg, 4, 0);
+                w16(arg, 6, 0);
+            }
+            0
+        }
         _ => errno(-25),
     }
 }
 
 /// ioctls do pty slave (/dev/pts/N): TIOCSCTTY (no-op), TCGETS/TCSETS
 /// (termios padrao). O ash faz TCGETS p/ ler a disciplina de linha.
-fn ioctl_pty_slave(cmd: usize, arg: usize) -> u64 {
+fn ioctl_pty_slave(slave_ep: usize, cmd: usize, arg: usize) -> u64 {
     const TIOCSCTTY: usize = 0x540E;
     const TCGETS: usize = 0x5401;
     const TCSETS: usize = 0x5402;
@@ -1267,16 +1342,23 @@ fn ioctl_pty_slave(cmd: usize, arg: usize) -> u64 {
         }
         TCSETS | TCSETSW | TCSETSF => 0, // aceita e ignora
         TIOCGWINSZ => {
-            // struct winsize (8 bytes): 24 linhas x 80 colunas.
+            // struct winsize (8 bytes): o tamanho posto pelo st no
+            // master via TIOCSWINSZ (default 24x80).
             if arg != 0 && syscall::user_range_ok(arg, 8) {
-                w16(arg, 0, 24); // ws_row
-                w16(arg, 2, 80); // ws_col
+                let (rows, cols) = crate::pty::pty_winsize(slave_ep);
+                w16(arg, 0, rows); // ws_row
+                w16(arg, 2, cols); // ws_col
                 w16(arg, 4, 0);
                 w16(arg, 6, 0);
             }
             0
         }
-        TIOCSWINSZ => 0,
+        TIOCSWINSZ => {
+            if arg != 0 && syscall::user_range_ok(arg, 8) {
+                crate::pty::pty_set_winsize(slave_ep, r16(arg, 0), r16(arg, 2));
+            }
+            0
+        }
         _ => errno(-25),
     }
 }
@@ -1850,6 +1932,20 @@ fn do_fork_linux(child_stack: Option<usize>) -> u64 {
     }
 }
 
+/// clone de thread real (CLONE_VM, ex.: pthread_create): a1=flags,
+/// a2=stack, a3=parent_tidptr, a4=tls, a5=child_tidptr.
+fn do_clone_thread(flags: usize, stack: usize, parent_tidptr: usize, tls: usize, child_tidptr: usize) -> u64 {
+    let frame = unsafe { &*star::user_frame() };
+    let ctx = star::user_ret_ctx();
+    let st = if stack != 0 { Some(stack) } else { None };
+    match unsafe {
+        process::fork_thread(frame, &ctx, st, tls, parent_tidptr, child_tidptr, flags)
+    } {
+        0 => errno(-12),
+        pid => pid as u64,
+    }
+}
+
 /// execve Linux: resolve links (/bin/sh -> /bin/busybox), carrega o
 /// ELF e registra o alvo para o stub fazer sysret para ele.
 /// Retorna 0 em sucesso (nunca observado — o processo recomeça).
@@ -2201,6 +2297,138 @@ pub fn dump_syscall_ring() {
 /// Dispatcher das syscalls Linux (chamado por star.rs).
 /// Argumentos: (num, rdi, rsi, rdx, r10, r8, r9). Retorno: 0..=2^63-1
 /// em sucesso, ou -errno (como u64) em erro.
+/// recvmsg/sendmsg (46/47): o libxtrans do X usa recvmsg p/ ler os
+/// clientes (ele precisa de ancillary data p/ SCM_RIGHTS; aqui nao ha
+/// dados ancilares — msg_controllen=0). Sem isso o servidor recebia
+/// -ENOSYS no ReadRequestFromClient, fechava o cliente e o XOpenDisplay
+/// falhava ("Failed to open the display", 2026-12-04). Le/escreve
+/// DIRETO nos iovecs do usuario — NUNCA um buffer temporario grande na
+/// stack de kernel (8 KB): um `[u8; 4096]` aqui estourou a stack e
+/// corrompeu o frame do pid 5 (FRAME-CORRUPT, mesmo bug do tmp_link).
+/// msghdr (x86-64): name@0, namelen@8, iov@16, iovlen@24, control@32,
+/// controllen@40, flags@48.
+fn do_recvmsg(fd: usize, msg: usize) -> u64 {
+    if !syscall::user_range_ok(msg, 56) {
+        return errno(-14);
+    }
+    let iov_ptr = r64(msg, 16) as usize;
+    let iovlen = r64(msg, 24) as usize;
+    if iovlen == 0 || iovlen > 16 {
+        return errno(-22);
+    }
+    if !syscall::user_range_ok(iov_ptr, iovlen * 16) {
+        return errno(-14);
+    }
+    // 1. Primeiro iovec: do_read bloqueante (cede ate haver dado ou o
+    // peer morrer), lendo direto no buffer do usuario.
+    let base0 = r64(iov_ptr, 0) as usize;
+    let len0 = r64(iov_ptr, 8) as usize;
+    if len0 == 0 {
+        return 0;
+    }
+    if !syscall::user_range_ok(base0, len0) {
+        return errno(-14);
+    }
+    let n0 = syscall::do_read(fd, base0, len0);
+    if (n0 as i64) < 0 {
+        return n0 as u64; // propaga -errno do do_read
+    }
+    let mut total = n0 as usize;
+    // 2. Restante (resto do 1o iovec + demais iovecs): drena sem
+    // bloquear o que ainda houver no buffer do socket. So p/ sockets.
+    let sock = match unsafe { process::fd_get(fd) } {
+        Some(e)
+            if e.kind as usize == process::FD_SOCKET
+                || e.kind as usize == process::FD_PTY_MASTER
+                || e.kind as usize == process::FD_PTY_SLAVE =>
+        {
+            e.sock as usize
+        }
+        _ => {
+            // Nao e socket: so o 1o read vale.
+            w32(msg, 8, 0);
+            w64(msg, 40, 0);
+            w32(msg, 48, 0);
+            return total as u64;
+        }
+    };
+    // Termina o 1o iovec e os seguintes, sem bloquear.
+    let mut i = 0usize;
+    let mut off_in_iov = total; // ja lidos dentro do iovec i
+    while i < iovlen {
+        let base = r64(iov_ptr, i * 16) as usize;
+        let len = r64(iov_ptr, i * 16 + 8) as usize;
+        if off_in_iov >= len {
+            i += 1;
+            off_in_iov = 0;
+            continue;
+        }
+        let want = len - off_in_iov;
+        if !syscall::user_range_ok(base + off_in_iov, want) {
+            return errno(-14);
+        }
+        let mut tmp = [0u8; 256];
+        let chunk = core::cmp::min(want, 256);
+        let got = crate::socket::read_from(sock, &mut tmp[..chunk]);
+        if got == 0 {
+            break; // sem mais dado em buffer; nao espera
+        }
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                tmp.as_ptr(),
+                (base + off_in_iov) as *mut u8,
+                got,
+            );
+        }
+        total += got;
+        off_in_iov += got;
+    }
+    // Sem endereco de origem (socket conectado) e sem ancillary data.
+    w32(msg, 8, 0); // msg_namelen = 0
+    w64(msg, 40, 0); // msg_controllen = 0
+    w32(msg, 48, 0); // msg_flags = 0
+    total as u64
+}
+
+fn do_sendmsg(fd: usize, msg: usize) -> u64 {
+    if !syscall::user_range_ok(msg, 56) {
+        return errno(-14);
+    }
+    let iov_ptr = r64(msg, 16) as usize;
+    let iovlen = r64(msg, 24) as usize;
+    if iovlen == 0 || iovlen > 16 {
+        return errno(-22);
+    }
+    if !syscall::user_range_ok(iov_ptr, iovlen * 16) {
+        return errno(-14);
+    }
+    // Escreve direto de cada iovec (do_write le do usuario); para no
+    // primeiro write parcial (buffer cheio) e devolve o total.
+    let mut total = 0usize;
+    for i in 0..iovlen {
+        let base = r64(iov_ptr, i * 16) as usize;
+        let len = r64(iov_ptr, i * 16 + 8) as usize;
+        if len == 0 {
+            continue;
+        }
+        if !syscall::user_range_ok(base, len) {
+            return errno(-14);
+        }
+        let n = syscall::do_write(fd, base, len);
+        if (n as i64) < 0 {
+            if total > 0 {
+                return total as u64;
+            }
+            return n as u64; // propaga -errno
+        }
+        total += n as usize;
+        if (n as usize) < len {
+            break; // parcial: nao tenta os proximos iovecs
+        }
+    }
+    total as u64
+}
+
 /// readlink(path, buf, bufsize): resolve sem seguir o link final.
 /// Usado por readlink(89) e readlinkat(267). O musl usa o 89 para
 /// `readlink()` (o 267 so aparece no `readlinkat()` direto) — sem o
@@ -2257,7 +2485,6 @@ pub fn linux_syscall_dispatch(
     let a3 = a3 as usize;
     let a4 = a4 as usize;
     let a5 = a5 as usize;
-    // TRACE TEMPORARIO: qual syscall o Xfbdev faz em loop. REMOVER.
     match num {
         0 => syscall::do_read(a1, a2, a3) as u64,
         1 => syscall::do_write(a1, a2, a3) as u64,
@@ -2390,9 +2617,21 @@ pub fn linux_syscall_dispatch(
             syscall::do_yield();
             errno(-4)
         }
-        35 => 0, // nanosleep: sem relogio (retorna na hora)
+        35 => {
+            // nanosleep(req, rem): espera de verdade ate o deadline
+            // (PIT 1000 Hz). Sem relogio retornava na hora e o X/
+            // Openbox nunca viam o tempo avancar.
+            match read_timespec_ns(a1) {
+                Some(ns) => {
+                    let deadline = crate::drivers::pit::now_ns().saturating_add(ns);
+                    sleep_until_ns(deadline);
+                    0
+                }
+                None => errno(-22),
+            }
+        }
         36 => 0, // alarm
-        39 => process::current_pid() as u64,
+        39 => process::current_tgid() as u64, // getpid (= tgid; p/ thread, o pid do lider)
         40 => do_sendfile(a1, a2, a3, a4),
         41 => {
             // socket(domain, type, protocol).
@@ -2462,6 +2701,8 @@ pub fn linux_syscall_dispatch(
         }
         44 => syscall::do_write(a1, a2, a3) as u64, // sendto (sem flags/destino)
         45 => syscall::do_read(a1, a2, a3) as u64,  // recvfrom
+        46 => do_sendmsg(a1, a2),                    // sendmsg
+        47 => do_recvmsg(a1, a2),                    // recvmsg
         48 => 0,                                     // shutdown
         49 => {
             // bind(fd, sockaddr*, addrlen).
@@ -2524,18 +2765,23 @@ pub fn linux_syscall_dispatch(
         54 => 0, // setsockopt
         55 => 0, // getsockopt
         56 => {
-            // clone(flags, stack, ...).
-            // CLONE_VM sozinho = thread real (pthread_create): nao suportado.
-            // CLONE_VM|CLONE_VFORK = vfork (o musl usa p/ popen() e o sh p/
-            // rodar comandos): o filho execve/exit logo; tratar como fork
-            // normal (copia o espaco de endereco — o filho nao escreve na
-            // memoria do pai antes do exec, que e o uso do popen/sh).
+            // clone(flags, stack, parent_tidptr, tls, child_tidptr).
+            // CLONE_VM sem CLONE_VFORK = thread real (pthread_create):
+            // implementado (fork_thread) — o ORRA tem um so espaco de
+            // endereco, entao a memoria ja e compartilhada; faltam so
+            // TLS/tgid/clear_tid (2026-12-04: o pango do openbox cria
+            // a thread '[pango] fontconfig' e sem ela o openbox aborta).
+            // CLONE_VM|CLONE_VFORK = vfork (o musl usa p/ popen() e o sh
+            // p/ rodar comandos): o filho execve/exit logo; tratar como
+            // fork normal (copia o espaco de endereco — o filho nao
+            // escreve na memoria do pai antes do exec, que e o uso do
+            // popen/sh).
             // A stack do filho (a2) TEM que ser honrada: o __clone do musl
             // passa o arg do filho nela ([RSP] = arg, fn em r9); ignorar
             // a2 fazia o filho ler lixo como arg e o child() do
             // posix_spawn faultar em *(arg+0x98) (EXC vec=14 rip=0x40487b).
             if a1 & 0x100 != 0 && a1 & 0x4000 == 0 {
-                return errno(-38); // CLONE_VM sem CLONE_VFORK: sem threads
+                return do_clone_thread(a1, a2, a3, a4, a5);
             }
             let st = if a2 != 0 { Some(a2) } else { None };
             do_fork_linux(st)
@@ -2588,8 +2834,8 @@ pub fn linux_syscall_dispatch(
                 1 => 0,                                        // F_GETFD
                 2 => 0,                                        // F_SETFD
                 3 => {
-                    // F_GETFL: modo de acesso.
-                    match entry.kind as usize {
+                    // F_GETFL: modo de acesso + O_NONBLOCK se setado.
+                    let base = match entry.kind as usize {
                         k if k == process::FD_FILE => 0,
                         k if k == process::FD_DIR => 0,
                         k if k == process::FD_FB0 => 2,
@@ -2598,9 +2844,22 @@ pub fn linux_syscall_dispatch(
                         k if k == process::FD_MEMPOOL => 2,
                         k if k == process::FD_NULL => 2,
                         _ => 0,
+                    };
+                    if entry.spare & process::FD_NONBLOCK != 0 {
+                        (base | 0x800) as u64 // O_NONBLOCK
+                    } else {
+                        base as u64
                     }
                 }
-                4 => 0,           // F_SETFL
+                4 => {
+                    // F_SETFL: honra O_NONBLOCK (0x800). Antes era no-op
+                    // e o read de socket bloqueava para sempre — o X
+                    // poe os sockets dos clientes em non-blocking e
+                    // espera EAGAIN quando nao ha dado (2026-12-04).
+                    let on = (a3 & 0x800) != 0;
+                    unsafe { process::fd_set_nonblock(a1, on); }
+                    0
+                }
                 5 | 6 | 7 => 0,   // F_GETLK/F_SETLK/F_SETLKW: sem locks
                 _ => errno(-22), // EINVAL
             }
@@ -2790,7 +3049,7 @@ pub fn linux_syscall_dispatch(
             0
         }
         169 => 0, // reboot (ignorado — sem permissao)
-        186 => 0, // gettid
+        186 => process::current_pid() as u64, // gettid (= pid, single-thread)
         187 => 0, // readahead
         188 => 0, // setxattr (ignorado)
         189 => 0, // lsetxattr
@@ -2804,8 +3063,60 @@ pub fn linux_syscall_dispatch(
         197 => 0, // removexattr
         198 => 0, // lremovexattr
         199 => 0, // fremovexattr
-        201 => 0, // time
-        202 => 0, // futex (sem espera real — single-thread)
+        201 => crate::drivers::pit::now_ns() / 1_000_000_000, // time: segundos desde o boot (sem RTC)
+        202 => {
+            // futex (2026-12-04, regressao do desktop): WAIT com espera
+            // de verdade. Antes o stub retornava 0 na hora, e qualquer
+            // waiter (ex.: o Xfbdev no input_mutex) girava em loop de
+            // syscalls a ~1,4M/s matando o scheduler de fome — o
+            // tick_hook so preempta a cada 200k syscalls, entao a sessao
+            // levava ~10 min para os 7000 yields do xstart e o desktop
+            // nunca subia no tempo do teste. Agora o WAIT cede a CPU
+            // (scheduler) ate *uaddr mudar; o retorno 0 apos o limite
+            // de yields e um wakeup espurio (legal: o chamador re-checa
+            // a condicao). WAKE e no-op: os waiters fazem polling do
+            // valor, entao nao ha lista de espera para acordar. O
+            // timeout (a4, timespec relativo) agora e honrado — o
+            // relogio real (PIT) existe desde 2026-12-04; sem timeout,
+            // o limite de yields faz o papel de timeout maximo.
+            let op = (a2 as u32) & 0x7f; // tira PRIVATE(128)/REALTIME(256)
+            match op {
+                0 => {
+                    // FUTEX_WAIT / FUTEX_WAIT_PRIVATE.
+                    if !syscall::user_range_ok(a1, 4) {
+                        return errno(-14);
+                    }
+                    let cur = unsafe { *(a1 as *const u32) };
+                    if cur != a3 as u32 {
+                        return errno(-11); // EAGAIN: valor ja mudou
+                    }
+                    let deadline = if a4 != 0 {
+                        read_timespec_ns(a4 as usize).map(|ns| {
+                            crate::drivers::pit::now_ns().saturating_add(ns)
+                        })
+                    } else {
+                        None
+                    };
+                    for _ in 0..100_000 {
+                        if let Some(d) = deadline {
+                            if crate::drivers::pit::now_ns() >= d {
+                                return errno(-110); // ETIMEDOUT
+                            }
+                        }
+                        unsafe {
+                            crate::process::scheduler();
+                        }
+                        let cur2 = unsafe { *(a1 as *const u32) };
+                        if cur2 != a3 as u32 {
+                            return 0;
+                        }
+                    }
+                    0 // wakeup espurio apos o limite; o chamador retenta
+                }
+                1 => 0, // FUTEX_WAKE / FUTEX_WAKE_PRIVATE: sem lista; polling
+                _ => 0, // demais ops (REQUEUE, PI, BITSET...): nao implementadas
+            }
+        }
         203 => 0, // sched_setaffinity (duplicado, ver 159)
         204 => {
             // sched_getaffinity(pid, cpusetsize, mask): 1 CPU.
@@ -2820,13 +3131,21 @@ pub fn linux_syscall_dispatch(
         217 => do_getdents64(a1, a2, a3),
         218 => process::current_pid() as u64, // set_tid_address
         228 => {
-            // clock_gettime(clockid, ts): {0, 0}.
-            if !syscall::user_range_ok(a2, 16) {
-                return errno(-14);
+            // clock_gettime(clockid, ts): relogio real (PIT 1000 Hz).
+            // Sem RTC, REALTIME == MONOTONIC == BOOTTIME (desde o boot).
+            // clockid invalido -> EINVAL.
+            match a1 {
+                0 | 1 | 7 => {
+                    if !syscall::user_range_ok(a2, 16) {
+                        return errno(-14);
+                    }
+                    let ns = crate::drivers::pit::now_ns();
+                    w64(a2, 0, ns / 1_000_000_000);
+                    w64(a2, 8, ns % 1_000_000_000);
+                    0
+                }
+                _ => errno(-22),
             }
-            w64(a2, 0, 0);
-            w64(a2, 8, 0);
-            0
         }
         229 => {
             // clock_getres(clockid, res): {0, 1000000} (1 ms).
@@ -2837,7 +3156,26 @@ pub fn linux_syscall_dispatch(
             w64(a2, 8, 1_000_000);
             0
         }
-        230 => 0, // clock_nanosleep
+        230 => {
+            // clock_nanosleep(clockid, flags, req, rem): espera ate o
+            // deadline (absoluto se TIMER_ABSTIME, relativo se nao).
+            match a1 {
+                0 | 1 | 7 => {
+                    let ns = match read_timespec_ns(a3) {
+                        Some(ns) => ns,
+                        None => return errno(-22),
+                    };
+                    let deadline = if a2 & 1 != 0 {
+                        ns
+                    } else {
+                        crate::drivers::pit::now_ns().saturating_add(ns)
+                    };
+                    sleep_until_ns(deadline);
+                    0
+                }
+                _ => errno(-22),
+            }
+        }
         231 => syscall::do_exit(a1) as u64, // exit_group
         213 => crate::epoll::epoll_create() as u64, // epoll_create
         232 => crate::epoll::epoll_wait(a1 as usize, a2 as usize, a3 as usize, a4 as usize) as u64, // epoll_wait

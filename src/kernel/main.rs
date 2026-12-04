@@ -235,6 +235,12 @@ pub extern "C" fn kmain(_magic: u32, mb_info: u32) -> ! {
 
         // ── Fase 4: drivers — PIC/IRQ, mouse PS/2, virtio-gpu/VESA ──
         drivers::pic::init();
+        // Relogio real (PIT 1000 Hz + IRQ0): sem ele o X carimba os
+        // eventos com time=0 e o Openbox trava em next_time() sem
+        // nunca virar WM (2026-12-04). Programa o PIT e so depois
+        // abre o IRQ0.
+        drivers::pit::init();
+        drivers::pic::unmask_timer();
         let mouse_ok = drivers::ps2_mouse::mouse_init();
         serial_write_str("Fase 4 - mouse PS/2: ");
         serial_write_str(if mouse_ok { "OK" } else { "ausente" });
@@ -282,10 +288,17 @@ pub extern "C" fn kmain(_magic: u32, mb_info: u32) -> ! {
 /// (311 mil linhas num teste do BusyBox), escondendo a saida util.
 /// O contador continua como throttle do scheduler/poll (a cada 100k).
 fn init_thread() -> ! {
-    let mut i: u64 = 0;
+    // Throttle por mascara de bits (2026-12-04): o `i % 100_000` era
+    // uma divisao de 64 bits por iteracao e, sob TCG (sem KVM), cada
+    // divisao custa ~500 ns — os dois threads de kernel queimavam todo
+    // o tempo nisso e o round-robin caia para ~9 ciclos/s, de modo que
+    // o sleep_yield(5000) do xstart levava ~10 min e o desktop nunca
+    // subia no tempo do teste. Com mascara (potencia de 2) nao ha
+    // divisao e o ciclo volta a milhares por segundo.
+    let mut n: u32 = 0;
     loop {
-        i += 1;
-        if i % 100_000 == 0 {
+        n = n.wrapping_add(1);
+        if n & 0xFFFF == 0 {
             unsafe {
                 process::scheduler();
             }
@@ -303,11 +316,13 @@ fn init_thread() -> ! {
 
 /// Thread "child" (PID 2): cede a CPU e faz poll do teclado/mouse.
 /// (Heartbeat "C2" removido pelo mesmo motivo do init_thread.)
+/// Throttle por mascara de bits (ver init_thread): `i % 100_000` era
+/// uma divisao de 64 bits por iteracao, muito lenta sob TCG.
 fn child_thread() -> ! {
-    let mut i: u64 = 0;
+    let mut n: u32 = 0;
     loop {
-        i += 1;
-        if i % 100_000 == 0 {
+        n = n.wrapping_add(1);
+        if n & 0xFFFF == 0 {
             unsafe {
                 process::scheduler();
             }

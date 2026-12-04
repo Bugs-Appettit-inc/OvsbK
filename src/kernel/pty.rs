@@ -29,6 +29,11 @@ struct Pty {
     used: bool,
     master_ep: usize,
     slave_ep: usize,
+    // Tamanho da janela (linhas, colunas): o st poe via TIOCSWINSZ
+    // no master (ttyresize) e o shell le via TIOCGWINSZ no slave.
+    // Padrao 24x80 (o que o ioctl do slave devolvia fixo antes).
+    rows: u16,
+    cols: u16,
 }
 
 impl Pty {
@@ -37,6 +42,8 @@ impl Pty {
             used: false,
             master_ep: usize::MAX,
             slave_ep: usize::MAX,
+            rows: 24,
+            cols: 80,
         }
     }
 }
@@ -64,6 +71,8 @@ pub fn pty_create() -> Option<(usize, usize, u8)> {
                 used: true,
                 master_ep: master,
                 slave_ep: slave,
+                rows: 24,
+                cols: 80,
             };
             let num = i as u8;
             *NEXT_NUM.lock() = (i as u8 + 1) % MAX_PTYS as u8;
@@ -93,6 +102,31 @@ pub fn pty_num_for_master(master_ep: usize) -> Option<u8> {
         }
     }
     None
+}
+
+/// Tamanho da janela (linhas, colunas) de um pty, dado qualquer um
+/// dos endpoints. Default 24x80 se o pty nao existir.
+pub fn pty_winsize(ep: usize) -> (u16, u16) {
+    let ptys = PTYS.lock();
+    for p in ptys.iter() {
+        if p.used && (p.master_ep == ep || p.slave_ep == ep) {
+            return (p.rows, p.cols);
+        }
+    }
+    (24, 80)
+}
+
+/// Poe o tamanho da janela (linhas, colunas) de um pty, dado qualquer
+/// um dos endpoints. O st poe via TIOCSWINSZ no master.
+pub fn pty_set_winsize(ep: usize, rows: u16, cols: u16) {
+    let mut ptys = PTYS.lock();
+    for p in ptys.iter_mut() {
+        if p.used && (p.master_ep == ep || p.slave_ep == ep) {
+            p.rows = rows;
+            p.cols = cols;
+            return;
+        }
+    }
 }
 
 /// Libera um pty (quando o master fecha). Destroi o endpoint master

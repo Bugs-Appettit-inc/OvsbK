@@ -19,7 +19,12 @@ use spin::Mutex;
 
 pub const ARENA_BASE: usize = 0x0500_0000;
 pub const ARENA_SIZE: usize = 32 * 1024 * 1024;
-const MAX_BLOCKS: usize = 64;
+// 256 entradas (era 64): o scan de fontes do fontconfig/pango faz
+// dezenas de mmaps simultaneos; com 64 a tabela lotava cedo e todo
+// alloc posterior virava bump sem registro (vazamento de 1 entrada
+// por alloc — ~27 MB sem reuso no crash do X, 2026-12-04). 256
+// entradas cabem no .bss e dao folga p/ o churn de fontes/threads.
+const MAX_BLOCKS: usize = 256;
 const PAGE: usize = 4096;
 
 #[derive(Clone, Copy)]
@@ -103,6 +108,9 @@ pub fn alloc(size: usize) -> usize {
     }
     // Bump.
     if inner.bump + size > ARENA_BASE + ARENA_SIZE {
+        // Sem memoria: devolve 0 e o chamador (do_mmap) vira ENOMEM
+        // (nunca 0 como "sucesso" — o musl trataria 0 como mapeamento
+        // valido no endereco 0; causa raiz 8, 2026-12-04).
         return 0;
     }
     let addr = inner.bump;

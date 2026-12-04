@@ -104,6 +104,34 @@ $(BUILD_DIR)/phdr-test: phdr-test.c
 		-Wl,-Ttext-segment=0x02800000 -Wl,--build-id=sha1 \
 		-o $@ phdr-test.c
 
+# xinfo: diagnostico X11 (arvore de janelas + WM check). Cliente X
+# minimo com libX11 estatica do sysroot; base 0x31000000 (livre:
+# egl-test 0x30000000, openbox 0x10000000, st 0x20000000).
+$(BUILD_DIR)/xinfo: xinfo.c
+	@mkdir -p $(BUILD_DIR)
+	$(MUSL_CC) -static -no-pie -Os -fno-stack-protector -fno-pie \
+		-I../xorg-build/sysroot/usr/include \
+		-Wl,-Ttext-segment=0x31000000 -Wl,--build-id=sha1 \
+		-o $@ xinfo.c \
+		$(SYSROOT_LIB)/libX11.a $(SYSROOT_LIB)/libxcb.a \
+		$(SYSROOT_LIB)/libXau.a $(SYSROOT_LIB)/libXdmcp.a
+
+# socktest: sonda crua do socket do X (sem libX11): connect no caminho
+# de arquivo e no abstrato + write/poll/read. Base 0x31100000.
+$(BUILD_DIR)/socktest: socktest.c
+	@mkdir -p $(BUILD_DIR)
+	$(MUSL_CC) -static -no-pie -Os -fno-stack-protector -fno-pie \
+		-Wl,-Ttext-segment=0x31100000 -Wl,--build-id=sha1 \
+		-o $@ socktest.c
+
+# ptytest: diagnostico do openpty() do st (posix_openpt, grantpt,
+# unlockpt, ptsname, open do slave, openpty completo). Base 0x31200000.
+$(BUILD_DIR)/ptytest: ptytest.c
+	@mkdir -p $(BUILD_DIR)
+	$(MUSL_CC) -static -no-pie -Os -fno-stack-protector -fno-pie \
+		-Wl,-Ttext-segment=0x31200000 -Wl,--build-id=sha1 \
+		-o $@ ptytest.c
+
 # Alvos da Fase 6 (servidor X, WM, terminal) — adicionados depois.
 x11: $(BUILD_DIR)/x11.elf $(BUILD_DIR)/wm.elf $(BUILD_DIR)/term.elf
 
