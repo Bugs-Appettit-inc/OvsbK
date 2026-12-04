@@ -125,11 +125,92 @@ enum VfsNode {
     DevPtmx,
     /// /dev/dri/card0: DRM do virtio-gpu virgl (Fase 7).
     DevDri,
+    /// /dev/dri/renderD128: no de render do mesmo DRM (Fase 7). O
+    /// EGL surfaceless do Mesa exige um render node p/ o caminho HW
+    /// (o card0 so e usado p/ swrast); sem ele o probe nao acha device.
+    DevDriRender,
+    /// Arquivo do /sys minimo (Fase 7, libdrm): indice em SYS_FILES.
+    SysFile(u8),
     /// /dev/pts/N: slave do pty N (criado pelo open de /dev/ptmx).
     DevPts(u8),
     ProcSelfExe,
     Link(usize), // indice em LINKS (lstat: nao segue)
     NotFound,
+}
+
+/// /sys minimo para o libdrm (Fase 7).
+///
+/// A enumeracao de devices do libdrm (drmGetDevices2 / drmGetDevice2)
+/// le, para o card0 (rdev 226:0):
+///   /sys/dev/char/226:0/device/{uevent,vendor,device,
+///     subsystem_vendor,subsystem_device,revision,subsystem}
+/// e faz stat de /sys/dev/char/226:0/device/drm. Sem isso o
+/// drmGetDevices2 volta 0 devices e o EGL surfaceless do Mesa nao
+/// encontra a GPU (eglInitialize falha). O `subsystem` e um symlink
+/// (ver initramfs::LINKS) apontando para um caminho terminado em
+/// "/pci"; os demais sao arquivos regulares somente-leitura.
+///
+/// O uevent carrega o slot PCI real do virtio-gpu (preenchido no boot
+/// por sysfs_set_gpu_slot(), chamado de virtio_gpu::init); o valor
+/// inicial e um default plausivel caso a GPU nao seja encontrada.
+static mut SYS_UEVENT_BUF: [u8; 40] = *b"PCI_SLOT_NAME=0000:00:04.0\n             ";
+static mut SYS_UEVENT_LEN: usize = 27; // len de "PCI_SLOT_NAME=0000:00:04.0\n"
+
+/// Conteudos fixos do /sys (indices 1..=5). O indice 0 e o uevent.
+const SYS_FIXED: [&[u8]; 5] = [
+    b"0x1af4\n", // vendor (Red Hat / virtio)
+    b"0x1050\n", // device (virtio-gpu)
+    b"0x1af4\n", // subsystem_vendor
+    b"0x1100\n", // subsystem_device
+    b"0x01\n",   // revision
+];
+
+/// Caminhos absolutos dos arquivos do /sys (mesma ordem de SYS_FILES).
+const SYS_PATHS: [&str; 6] = [
+    "/sys/dev/char/226:0/device/uevent",
+    "/sys/dev/char/226:0/device/vendor",
+    "/sys/dev/char/226:0/device/device",
+    "/sys/dev/char/226:0/device/subsystem_vendor",
+    "/sys/dev/char/226:0/device/subsystem_device",
+    "/sys/dev/char/226:0/device/revision",
+];
+
+/// Conteudo de um arquivo do /sys pelo indice (0=uevent, 1..=5 fixos).
+pub(crate) fn sys_content(idx: u8) -> &'static [u8] {
+    match idx {
+        0 => unsafe { &SYS_UEVENT_BUF[..SYS_UEVENT_LEN] },
+        1..=5 => SYS_FIXED[(idx - 1) as usize],
+        _ => b"",
+    }
+}
+
+/// Preenche o uevent com o slot PCI real do virtio-gpu
+/// ("PCI_SLOT_NAME=0000:BB:DD.F\n"). Chamado uma vez no boot, antes
+/// do userland subir; depois disso o buffer nunca mais muda.
+pub(crate) fn sysfs_set_gpu_slot(bus: u8, dev: u8, func: u8) {
+    let mut buf = [0u8; 40];
+    let pre = b"PCI_SLOT_NAME=0000:";
+    buf[..pre.len()].copy_from_slice(pre);
+    let mut n = pre.len();
+    let hex = b"0123456789abcdef";
+    buf[n] = hex[(bus >> 4) as usize];
+    buf[n + 1] = hex[(bus & 15) as usize];
+    n += 2;
+    buf[n] = b':';
+    n += 1;
+    buf[n] = hex[(dev >> 4) as usize];
+    buf[n + 1] = hex[(dev & 15) as usize];
+    n += 2;
+    buf[n] = b'.';
+    n += 1;
+    buf[n] = hex[(func & 15) as usize];
+    n += 1;
+    buf[n] = b'\n';
+    n += 1;
+    unsafe {
+        SYS_UEVENT_BUF[..n].copy_from_slice(&buf[..n]);
+        SYS_UEVENT_LEN = n;
+    }
 }
 
 fn dir_path(idx: u8) -> &'static str {
@@ -154,6 +235,17 @@ fn dir_path(idx: u8) -> &'static str {
         17 => "/usr/share/fonts/X11/misc",
         18 => "/tmp",
         19 => "/dev/dri",
+        // /sys minimo (Fase 7, libdrm).
+        20 => "/sys",
+        21 => "/sys/dev",
+        22 => "/sys/dev/char",
+        23 => "/sys/dev/char/226:0",
+        24 => "/sys/dev/char/226:0/device",
+        25 => "/sys/dev/char/226:0/device/drm",
+        // /sys do render node (mesmo GPU, minor 128).
+        26 => "/sys/dev/char/226:128",
+        27 => "/sys/dev/char/226:128/device",
+        28 => "/sys/dev/char/226:128/device/drm",
         _ => "/etc",
     }
 }
@@ -298,9 +390,34 @@ fn resolve_path(path: &str, follow: bool) -> VfsNode {
         "/usr/share/fonts/X11/misc" => VfsNode::Dir(17),
         "/tmp" => VfsNode::Dir(18),
         "/dev/dri" => VfsNode::Dir(19),
+        // /sys minimo (Fase 7, libdrm).
+        "/sys" => VfsNode::Dir(20),
+        "/sys/dev" => VfsNode::Dir(21),
+        "/sys/dev/char" => VfsNode::Dir(22),
+        "/sys/dev/char/226:0" => VfsNode::Dir(23),
+        "/sys/dev/char/226:0/device" => VfsNode::Dir(24),
+        "/sys/dev/char/226:0/device/drm" => VfsNode::Dir(25),
+        "/sys/dev/char/226:0/device/uevent" => VfsNode::SysFile(0),
+        "/sys/dev/char/226:0/device/vendor" => VfsNode::SysFile(1),
+        "/sys/dev/char/226:0/device/device" => VfsNode::SysFile(2),
+        "/sys/dev/char/226:0/device/subsystem_vendor" => VfsNode::SysFile(3),
+        "/sys/dev/char/226:0/device/subsystem_device" => VfsNode::SysFile(4),
+        "/sys/dev/char/226:0/device/revision" => VfsNode::SysFile(5),
+        // Render node (mesmo GPU; os arquivos do /sys tem o mesmo
+        // conteudo — o slot PCI e o mesmo).
+        "/sys/dev/char/226:128" => VfsNode::Dir(26),
+        "/sys/dev/char/226:128/device" => VfsNode::Dir(27),
+        "/sys/dev/char/226:128/device/drm" => VfsNode::Dir(28),
+        "/sys/dev/char/226:128/device/uevent" => VfsNode::SysFile(0),
+        "/sys/dev/char/226:128/device/vendor" => VfsNode::SysFile(1),
+        "/sys/dev/char/226:128/device/device" => VfsNode::SysFile(2),
+        "/sys/dev/char/226:128/device/subsystem_vendor" => VfsNode::SysFile(3),
+        "/sys/dev/char/226:128/device/subsystem_device" => VfsNode::SysFile(4),
+        "/sys/dev/char/226:128/device/revision" => VfsNode::SysFile(5),
         "/dev/null" => VfsNode::DevNull,
         "/dev/fb0" => VfsNode::DevFb0,
         "/dev/dri/card0" => VfsNode::DevDri,
+        "/dev/dri/renderD128" => VfsNode::DevDriRender,
         "/dev/input/event0" => VfsNode::DevInputEvent0,
         "/proc/self/exe" => VfsNode::ProcSelfExe,
         "/proc/self" => VfsNode::Dir(3),
@@ -343,6 +460,8 @@ fn node_abs_path(node: VfsNode, out: &mut [u8; 256]) -> usize {
         VfsNode::DevNull => "/dev/null",
         VfsNode::DevFb0 => "/dev/fb0",
         VfsNode::DevDri => "/dev/dri/card0",
+        VfsNode::DevDriRender => "/dev/dri/renderD128",
+        VfsNode::SysFile(i) => SYS_PATHS[i as usize],
         VfsNode::DevTty0 => "/dev/tty0",
         VfsNode::DevInputEvent0 => "/dev/input/event0",
         VfsNode::DevPtmx => "/dev/ptmx",
@@ -384,11 +503,12 @@ fn dir_entries(
     let mut n = 0;
     match dir {
         0 => {
-            let e: [(&str, u8, u64); 5] = [
+            let e: [(&str, u8, u64); 6] = [
                 ("bin", DT_DIR, 101),
                 ("dev", DT_DIR, 102),
                 ("proc", DT_DIR, 103),
                 ("etc", DT_DIR, 104),
+                ("sys", DT_DIR, 105),
                 ("hello.txt", DT_REG, 2),
             ];
             for (name, ty, ino) in e {
@@ -443,9 +563,99 @@ fn dir_entries(
             n += 1;
         }
         19 => {
-            // /dev/dri: so o card0 nesta v1 (sem renderD128).
+            // /dev/dri: card0 (primario) + renderD128 (no de render;
+            // o EGL surfaceless exige o render node p/ o caminho HW).
             names[n] = "card0";
             types[n] = DT_CHR;
+            inos[n] = 305;
+            n += 1;
+            names[n] = "renderD128";
+            types[n] = DT_CHR;
+            inos[n] = 306;
+            n += 1;
+        }
+        // /sys minimo (Fase 7, libdrm): o libdrm varre /dev/dri e
+        // le os arquivos do device PCI do card0.
+        20 => {
+            names[n] = "dev";
+            types[n] = DT_DIR;
+            inos[n] = 120;
+            n += 1;
+        }
+        21 => {
+            names[n] = "char";
+            types[n] = DT_DIR;
+            inos[n] = 121;
+            n += 1;
+        }
+        22 => {
+            names[n] = "226:0";
+            types[n] = DT_DIR;
+            inos[n] = 122;
+            n += 1;
+            names[n] = "226:128";
+            types[n] = DT_DIR;
+            inos[n] = 126;
+            n += 1;
+        }
+        23 => {
+            names[n] = "device";
+            types[n] = DT_DIR;
+            inos[n] = 123;
+            n += 1;
+        }
+        24 => {
+            let e: [(&str, u8, u64); 8] = [
+                ("uevent", DT_REG, 600),
+                ("vendor", DT_REG, 601),
+                ("device", DT_REG, 602),
+                ("subsystem_vendor", DT_REG, 603),
+                ("subsystem_device", DT_REG, 604),
+                ("revision", DT_REG, 605),
+                ("subsystem", DT_LNK, 606),
+                ("drm", DT_DIR, 125),
+            ];
+            for (name, ty, ino) in e {
+                names[n] = name;
+                types[n] = ty;
+                inos[n] = ino;
+                n += 1;
+            }
+        }
+        25 => {
+            names[n] = "card0";
+            types[n] = DT_DIR;
+            inos[n] = 305;
+            n += 1;
+        }
+        // /sys do render node (mesmo GPU, minor 128).
+        26 => {
+            names[n] = "device";
+            types[n] = DT_DIR;
+            inos[n] = 127;
+            n += 1;
+        }
+        27 => {
+            let e: [(&str, u8, u64); 8] = [
+                ("uevent", DT_REG, 600),
+                ("vendor", DT_REG, 601),
+                ("device", DT_REG, 602),
+                ("subsystem_vendor", DT_REG, 603),
+                ("subsystem_device", DT_REG, 604),
+                ("revision", DT_REG, 605),
+                ("subsystem", DT_LNK, 606),
+                ("drm", DT_DIR, 128),
+            ];
+            for (name, ty, ino) in e {
+                names[n] = name;
+                types[n] = ty;
+                inos[n] = ino;
+                n += 1;
+            }
+        }
+        28 => {
+            names[n] = "card0";
+            types[n] = DT_DIR;
             inos[n] = 305;
             n += 1;
         }
@@ -569,6 +779,11 @@ fn stat_path(path: &str, buf: usize, follow: bool) -> u64 {
         VfsNode::DevNull => write_stat_rdev(buf, 0, 0o020666, 300, 0x0103),
         VfsNode::DevFb0 => write_stat_rdev(buf, 0, 0o020600, 301, 0),
         VfsNode::DevDri => write_stat_rdev(buf, 0, 0o020660, 305, 0xE200), // DRM major 226, minor 0
+        VfsNode::DevDriRender => write_stat_rdev(buf, 0, 0o020660, 306, 0xE280), // DRM major 226, minor 128
+        VfsNode::SysFile(i) => {
+            let data = sys_content(i);
+            write_stat(buf, data.len(), 0o100444, false, 600 + i as u64)
+        }
         VfsNode::DevTty0 => write_stat_rdev(buf, 0, 0o020600, 302, 0x0400),
         VfsNode::DevInputEvent0 => write_stat_rdev(buf, 0, 0o020600, 303, 0),
         VfsNode::DevPtmx => write_stat_rdev(buf, 0, 0o020666, 304, 0x0502),
@@ -626,11 +841,23 @@ fn stat_fd(fd: usize, buf: usize) -> u64 {
             let mode = if f.path.ends_with(".elf") { 0o100755 } else { 0o100644 };
             write_stat(buf, f.data.len(), mode, false, (idx + 1) as u64)
         }
+        k if k == process::FD_SYS => {
+            let data = sys_content(entry.sock as u8);
+            write_stat(buf, data.len(), 0o100444, false, 600 + entry.sock as u64)
+        }
         k if k == process::FD_DIR => {
             write_stat(buf, 4096, 0o040755, true, 100 + entry.sock as u64)
         }
         k if k == process::FD_FB0 => write_stat(buf, 0, 0o020600, false, 301),
-        k if k == process::FD_DRI => write_stat_rdev(buf, 0, 0o020660, 305, 0xE200),
+        k if k == process::FD_DRI => {
+            // fstat do card0/renderD128: rdev certo p/ cada no
+            // (226:0 vs 226:128) — o libdrm usa o rdev p/ achar o device.
+            if crate::drm::file_is_render(entry.sock as usize) {
+                write_stat_rdev(buf, 0, 0o020660, 306, 0xE280)
+            } else {
+                write_stat_rdev(buf, 0, 0o020660, 305, 0xE200)
+            }
+        }
         k if k == process::FD_TTY => write_stat(buf, 0, 0o020600, false, 302),
         k if k == process::FD_INPUT_EVENT0 => write_stat(buf, 0, 0o020600, false, 303),
         k if k == process::FD_PTY_MASTER => write_stat_rdev(buf, 0, 0o020666, 304, 0x0502),
@@ -674,6 +901,19 @@ fn open_node(node: VfsNode, flags: usize) -> u64 {
                 None => errno(-24),
             }
         }
+        VfsNode::SysFile(i) => {
+            // /sys: somente leitura (fopen do libdrm).
+            if flags & O_DIRECTORY != 0 {
+                return errno(-20); // ENOTDIR
+            }
+            if want_write || want_create || want_trunc {
+                return errno(-30); // EROFS
+            }
+            match unsafe { process::fd_alloc(process::FD_SYS as u8, i as u16) } {
+                Some(fd) => fd as u64,
+                None => errno(-24),
+            }
+        }
         VfsNode::Dir(d) => {
             if want_write {
                 return errno(-21); // EISDIR
@@ -699,6 +939,23 @@ fn open_node(node: VfsNode, flags: usize) -> u64 {
             // open("/dev/dri/card0"): aloca um slot de arquivo DRM; o
             // contexto virgl nasce no primeiro RESOURCE_CREATE.
             match crate::drm::file_open() {
+                Some(slot) => {
+                    match unsafe {
+                        process::fd_alloc(process::FD_DRI as u8, slot as u16)
+                    } {
+                        Some(fd) => fd as u64,
+                        None => {
+                            crate::drm::file_close(slot);
+                            errno(-24)
+                        }
+                    }
+                }
+                None => errno(-24),
+            }
+        }
+        VfsNode::DevDriRender => {
+            // open("/dev/dri/renderD128"): mesmo DRM, no de render.
+            match crate::drm::file_open_render() {
                 Some(slot) => {
                     match unsafe {
                         process::fd_alloc(process::FD_DRI as u8, slot as u16)
@@ -1843,6 +2100,11 @@ fn do_statx(dirfd: usize, path_addr: usize, flags: usize, buf: usize) -> u64 {
         VfsNode::DevNull => (0, 0o020666, 300, false),
         VfsNode::DevFb0 => (0, 0o020600, 301, false),
         VfsNode::DevDri => (0, 0o020660, 305, false),
+        VfsNode::DevDriRender => (0, 0o020660, 306, false),
+        VfsNode::SysFile(i) => {
+            let data = sys_content(i);
+            (data.len(), 0o100444, 600 + i as u64, false)
+        }
         VfsNode::DevTty0 => (0, 0o020600, 302, false),
         VfsNode::DevInputEvent0 => (0, 0o020600, 303, false),
         VfsNode::DevPtmx => (0, 0o020666, 304, false),
@@ -1939,6 +2201,41 @@ pub fn dump_syscall_ring() {
 /// Dispatcher das syscalls Linux (chamado por star.rs).
 /// Argumentos: (num, rdi, rsi, rdx, r10, r8, r9). Retorno: 0..=2^63-1
 /// em sucesso, ou -errno (como u64) em erro.
+/// readlink(path, buf, bufsize): resolve sem seguir o link final.
+/// Usado por readlink(89) e readlinkat(267). O musl usa o 89 para
+/// `readlink()` (o 267 so aparece no `readlinkat()` direto) — sem o
+/// 89 o libdrm falhava com -ENOSYS no `drmGetDevice2` (o
+/// `get_subsystem_type` faz readlink de .../device/subsystem).
+fn do_readlink(path: &str, buf: usize, bufsize: usize) -> u64 {
+    let node = resolve_path(path, false);
+    let target: &[u8] = match node {
+        VfsNode::Link(i) => initramfs::LINKS[i].1.as_bytes(),
+        VfsNode::ProcSelfExe => {
+            let mut p = [0u8; 256];
+            let n = node_abs_path(node, &mut p);
+            if n == 0 {
+                return errno(-2);
+            }
+            // O buffer estatico nao pode ser devolvido como slice;
+            // copia direto e retorna.
+            if !syscall::user_range_ok(buf, bufsize) {
+                return errno(-14);
+            }
+            let take = core::cmp::min(n, bufsize);
+            w_bytes(buf, 0, &p[..take]);
+            return take as u64;
+        }
+        VfsNode::NotFound => return errno(-2),
+        _ => return errno(-22), // EINVAL: nao e um link
+    };
+    if !syscall::user_range_ok(buf, bufsize) {
+        return errno(-14);
+    }
+    let take = core::cmp::min(target.len(), bufsize);
+    w_bytes(buf, 0, &target[..take]);
+    take as u64
+}
+
 pub fn linux_syscall_dispatch(
     num: u64,
     a1: u64,
@@ -2031,12 +2328,13 @@ pub fn linux_syscall_dispatch(
                 VfsNode::NotFound => errno(-2),
                 VfsNode::File(_) | VfsNode::Dir(_) | VfsNode::DevNull | VfsNode::DevFb0
                 | VfsNode::DevTty0 | VfsNode::DevInputEvent0 | VfsNode::DevPtmx
-                | VfsNode::DevPts(_) | VfsNode::DevDri | VfsNode::ProcSelfExe => {
+                | VfsNode::DevPts(_) | VfsNode::DevDri | VfsNode::DevDriRender
+                | VfsNode::ProcSelfExe | VfsNode::SysFile(_) => {
                     if a2 & 2 != 0 {
                         // W_OK: FS somente-leitura (salvo /dev/null).
                         match node {
                             VfsNode::DevNull | VfsNode::DevFb0 | VfsNode::DevTty0
-                            | VfsNode::DevDri => 0,
+                            | VfsNode::DevDri | VfsNode::DevDriRender => 0,
                             _ => errno(-30),
                         }
                     } else if a2 & 1 != 0 {
@@ -2570,39 +2868,21 @@ pub fn linux_syscall_dispatch(
             };
             stat_path(path, a3, a4 & AT_SYMLINK_NOFOLLOW == 0)
         }
+        89 => {
+            // readlink(path, buf, bufsize) — o musl usa o 89 para
+            // readlink() (nao o 267); sem ele o libdrm dava -ENOSYS.
+            // (87 e o unlink — nao confundir.)
+            match syscall::user_path_str(a1) {
+                Some(p) => do_readlink(p, a2, a3),
+                None => errno(-14),
+            }
+        }
         267 => {
             // readlinkat(dirfd, path, buf, bufsize).
-            let path = match syscall::user_path_str(a2) {
-                Some(p) => p,
-                None => return errno(-14),
-            };
-            let node = resolve_path(path, false);
-            let target: &[u8] = match node {
-                VfsNode::Link(i) => initramfs::LINKS[i].1.as_bytes(),
-                VfsNode::ProcSelfExe => {
-                    let mut p = [0u8; 256];
-                    let n = node_abs_path(node, &mut p);
-                    if n == 0 {
-                        return errno(-2);
-                    }
-                    // O buffer estatico nao pode ser devolvido como slice;
-                    // copia direto e retorna.
-                    if !syscall::user_range_ok(a3, a4) {
-                        return errno(-14);
-                    }
-                    let take = core::cmp::min(n, a4);
-                    w_bytes(a3, 0, &p[..take]);
-                    return take as u64;
-                }
-                VfsNode::NotFound => return errno(-2),
-                _ => return errno(-22),
-            };
-            if !syscall::user_range_ok(a3, a4) {
-                return errno(-14);
+            match syscall::user_path_str(a2) {
+                Some(p) => do_readlink(p, a3, a4),
+                None => errno(-14),
             }
-            let take = core::cmp::min(target.len(), a4);
-            w_bytes(a3, 0, &target[..take]);
-            take as u64
         }
         269 => {
             // faccessat(dirfd, path, mode, flags).

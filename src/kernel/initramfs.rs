@@ -47,6 +47,17 @@ pub static FILES: &[InitFile] = &[
         data: include_bytes!("../../userland/build/drm-test.elf"),
     },
     InitFile {
+        path: "/bin/egl-test",
+        // Fase 7: cliente EGL/GLES2 minimo (Mesa virgl estatico, 20 MB).
+        data: include_bytes!("../../userland/build/egl-test"),
+    },
+    InitFile {
+        path: "/bin/phdr-test",
+        // Fase 7: diagnostico do dladdr/dl_iterate_phdr (o Mesa usa
+        // build_id_find_nhdr_for_addr no virgl_disk_cache_create).
+        data: include_bytes!("../../userland/build/phdr-test"),
+    },
+    InitFile {
         path: "/bin/x11",
         data: include_bytes!("../../userland/build/x11.elf"),
     },
@@ -1463,6 +1474,11 @@ pub static LINKS: &[(&str, &str)] = &[
     ("/bin/yes", "/bin/busybox"),
     ("/bin/basename", "/bin/busybox"),
     ("/bin/dirname", "/bin/busybox"),
+    // /sys minimo (Fase 7, libdrm): o libdrm faz readlink de
+    // .../device/subsystem e espera um alvo terminado em "/pci".
+    // O alvo nao precisa existir: so o readlink e usado.
+    ("/sys/dev/char/226:0/device/subsystem", "../../../../bus/pci"),
+    ("/sys/dev/char/226:128/device/subsystem", "../../../../bus/pci"),
 ];
 
 /// Procura um arquivo pelo caminho exato. Retorna os bytes ou None.

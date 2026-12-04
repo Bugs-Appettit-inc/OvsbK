@@ -52,6 +52,58 @@ $(BUILD_DIR)/drm-test.elf: drm-test.c link.ld
 	@mkdir -p $(BUILD_DIR)
 	$(CC) $(CFLAGS) -Ttext=0x02800000 $(LDFLAGS) -o $@ drm-test.c
 
+# egl-test (Fase 7): cliente EGL/GLES2 minimo p/ validar o Mesa virgl.
+# Binario musl estatico (o loader ET_DYN/PIE nao funciona; ver
+# PROGRESS.md). Usa -Ttext-segment (o -Ttext sozinho NAO move o 1o
+# LOAD). Base 0x30000000 — longe do shell (0x03000000), da arena anon
+# (0x05000000-0x07000000) e do openbox/st (0x10000000/0x20000000).
+# O Mesa foi compilado estatico (xorg-build/mesa-static.patch):
+# libgallium-25.2.8.so e um ARQUIVO .a com esse nome (name_suffix do
+# meson) contendo todo o stack Gallium (832 objetos, 36 MB).
+MESA_BUILD := ../xorg-build/mesa-25.2.8/build-orra
+MESA_INC := ../xorg-build/mesa-25.2.8/include
+MUSL_CC := /home/hatch/workspace/toolchains/x86_64-linux-musl-native/bin/g++
+# (g++ e nao gcc: o compilador GLSL do Mesa e C++ e precisa do libstdc++.)
+SYSROOT_LIB := ../xorg-build/sysroot/usr/lib
+MESA_LIBS := -Wl,--start-group \
+	$(MESA_BUILD)/src/mapi/es2api/libGLESv2.a \
+	$(MESA_BUILD)/src/egl/libEGL.a \
+	$(MESA_BUILD)/src/mapi/shared-glapi/libglapi.a \
+	$(MESA_BUILD)/src/gallium/targets/dri/libgallium-25.2.8.so \
+	$(SYSROOT_LIB)/libdrm.a $(SYSROOT_LIB)/libexpat.a \
+	../xorg-build/sysroot/lib/libz.a \
+	$(SYSROOT_LIB)/libxcb.a $(SYSROOT_LIB)/libXau.a \
+	$(SYSROOT_LIB)/libXdmcp.a $(SYSROOT_LIB)/libxcb-randr.a \
+	$(SYSROOT_LIB)/libxcb-render.a $(SYSROOT_LIB)/libxcb-dri3.a \
+	$(SYSROOT_LIB)/libxcb-present.a $(SYSROOT_LIB)/libxcb-xfixes.a \
+	$(SYSROOT_LIB)/libxcb-shape.a $(SYSROOT_LIB)/libxcb-sync.a \
+	$(SYSROOT_LIB)/libxcb-shm.a $(SYSROOT_LIB)/libxcb-dri2.a \
+	$(SYSROOT_LIB)/libX11.a $(SYSROOT_LIB)/libX11-xcb.a \
+	$(SYSROOT_LIB)/libxshmfence.a \
+	-Wl,--end-group -lm -lpthread
+# O Mesa referencia pthread_mutexattr_* como simbolos FRACOS (ver
+# `nm threads_posix.c.o`: 'w'): o link estatico nao puxa esses objetos
+# do libc.a e o linker resolve o call p/ 0 — o mtx_init recursivo
+# (usado pelo _mesa_init_shared_handles) pulava p/ 0x0 (EXC vec=14
+# rip=0x1). Os -u forcam o pull dos objetos do musl.
+$(BUILD_DIR)/egl-test: egl-test.c
+	@mkdir -p $(BUILD_DIR)
+	$(MUSL_CC) -static -no-pie -Os -fno-stack-protector -fno-pie \
+		-I$(MESA_INC) -I../xorg-build/sysroot/usr/include \
+		-I../xorg-build/sysroot/usr/include/libdrm \
+		-Wl,-Ttext-segment=0x30000000 -Wl,--build-id=sha1 \
+		-Wl,-u,pthread_mutexattr_init -Wl,-u,pthread_mutexattr_settype \
+		-Wl,-u,pthread_mutexattr_destroy \
+		-o $@ egl-test.c $(MESA_LIBS)
+
+# phdr-test (Fase 7): diagnostico do dladdr/dl_iterate_phdr no ORRA.
+# Binario musl estatico com libc (printf/dladdr/dl_iterate_phdr).
+$(BUILD_DIR)/phdr-test: phdr-test.c
+	@mkdir -p $(BUILD_DIR)
+	$(MUSL_CC) -static -no-pie -Os -fno-stack-protector -fno-pie \
+		-Wl,-Ttext-segment=0x02800000 -Wl,--build-id=sha1 \
+		-o $@ phdr-test.c
+
 # Alvos da Fase 6 (servidor X, WM, terminal) — adicionados depois.
 x11: $(BUILD_DIR)/x11.elf $(BUILD_DIR)/wm.elf $(BUILD_DIR)/term.elf
 
