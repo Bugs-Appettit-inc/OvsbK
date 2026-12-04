@@ -42,6 +42,11 @@ pub static FILES: &[InitFile] = &[
         data: include_bytes!("../../userland/build/epoll-test.elf"),
     },
     InitFile {
+        path: "/bin/drm-test",
+        // Fase 7: teste do DRM minimo (/dev/dri/card0, virgl).
+        data: include_bytes!("../../userland/build/drm-test.elf"),
+    },
+    InitFile {
         path: "/bin/x11",
         data: include_bytes!("../../userland/build/x11.elf"),
     },

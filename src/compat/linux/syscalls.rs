@@ -110,7 +110,7 @@ fn w_bytes(buf: usize, off: usize, data: &[u8]) {
 #[derive(Clone, Copy, PartialEq)]
 enum VfsNode {
     File(usize),
-    Dir(u8), // 0=/, 1=/bin, 2=/dev, 3=/proc, 4=/etc, 5=/usr, 6=/usr/share, 7=/usr/share/X11, 8=/usr/share/X11/xkb, 9..14=xkb/{compat,geometry,keycodes,rules,symbols,types}, 15=/usr/share/fonts, 16=/usr/share/fonts/X11, 17=.../misc, 18=/tmp
+    Dir(u8), // 0=/, 1=/bin, 2=/dev, 3=/proc, 4=/etc, 5=/usr, 6=/usr/share, 7=/usr/share/X11, 8=/usr/share/X11/xkb, 9..14=xkb/{compat,geometry,keycodes,rules,symbols,types}, 15=/usr/share/fonts, 16=/usr/share/fonts/X11, 17=.../misc, 18=/tmp, 19=/dev/dri
     DevNull,
     DevFb0,
     /// /dev/tty0: terminal virtual. O Xfbdev abre p/ VT switching;
@@ -123,6 +123,8 @@ enum VfsNode {
     DevInputEvent0,
     /// /dev/ptmx: master do pty (open cria um par pty novo).
     DevPtmx,
+    /// /dev/dri/card0: DRM do virtio-gpu virgl (Fase 7).
+    DevDri,
     /// /dev/pts/N: slave do pty N (criado pelo open de /dev/ptmx).
     DevPts(u8),
     ProcSelfExe,
@@ -151,6 +153,7 @@ fn dir_path(idx: u8) -> &'static str {
         16 => "/usr/share/fonts/X11",
         17 => "/usr/share/fonts/X11/misc",
         18 => "/tmp",
+        19 => "/dev/dri",
         _ => "/etc",
     }
 }
@@ -294,8 +297,10 @@ fn resolve_path(path: &str, follow: bool) -> VfsNode {
         "/usr/share/fonts/X11" => VfsNode::Dir(16),
         "/usr/share/fonts/X11/misc" => VfsNode::Dir(17),
         "/tmp" => VfsNode::Dir(18),
+        "/dev/dri" => VfsNode::Dir(19),
         "/dev/null" => VfsNode::DevNull,
         "/dev/fb0" => VfsNode::DevFb0,
+        "/dev/dri/card0" => VfsNode::DevDri,
         "/dev/input/event0" => VfsNode::DevInputEvent0,
         "/proc/self/exe" => VfsNode::ProcSelfExe,
         "/proc/self" => VfsNode::Dir(3),
@@ -337,6 +342,7 @@ fn node_abs_path(node: VfsNode, out: &mut [u8; 256]) -> usize {
         VfsNode::Dir(d) => dir_path(d),
         VfsNode::DevNull => "/dev/null",
         VfsNode::DevFb0 => "/dev/fb0",
+        VfsNode::DevDri => "/dev/dri/card0",
         VfsNode::DevTty0 => "/dev/tty0",
         VfsNode::DevInputEvent0 => "/dev/input/event0",
         VfsNode::DevPtmx => "/dev/ptmx",
@@ -430,6 +436,17 @@ fn dir_entries(
             names[n] = "fb0";
             types[n] = DT_CHR;
             inos[n] = 301;
+            n += 1;
+            names[n] = "dri";
+            types[n] = DT_DIR;
+            inos[n] = 305;
+            n += 1;
+        }
+        19 => {
+            // /dev/dri: so o card0 nesta v1 (sem renderD128).
+            names[n] = "card0";
+            types[n] = DT_CHR;
+            inos[n] = 305;
             n += 1;
         }
         3 => {
@@ -551,6 +568,7 @@ fn stat_path(path: &str, buf: usize, follow: bool) -> u64 {
         VfsNode::Dir(d) => write_stat(buf, 4096, 0o040755, true, 100 + d as u64),
         VfsNode::DevNull => write_stat_rdev(buf, 0, 0o020666, 300, 0x0103),
         VfsNode::DevFb0 => write_stat_rdev(buf, 0, 0o020600, 301, 0),
+        VfsNode::DevDri => write_stat_rdev(buf, 0, 0o020660, 305, 0xE200), // DRM major 226, minor 0
         VfsNode::DevTty0 => write_stat_rdev(buf, 0, 0o020600, 302, 0x0400),
         VfsNode::DevInputEvent0 => write_stat_rdev(buf, 0, 0o020600, 303, 0),
         VfsNode::DevPtmx => write_stat_rdev(buf, 0, 0o020666, 304, 0x0502),
@@ -612,6 +630,7 @@ fn stat_fd(fd: usize, buf: usize) -> u64 {
             write_stat(buf, 4096, 0o040755, true, 100 + entry.sock as u64)
         }
         k if k == process::FD_FB0 => write_stat(buf, 0, 0o020600, false, 301),
+        k if k == process::FD_DRI => write_stat_rdev(buf, 0, 0o020660, 305, 0xE200),
         k if k == process::FD_TTY => write_stat(buf, 0, 0o020600, false, 302),
         k if k == process::FD_INPUT_EVENT0 => write_stat(buf, 0, 0o020600, false, 303),
         k if k == process::FD_PTY_MASTER => write_stat_rdev(buf, 0, 0o020666, 304, 0x0502),
@@ -676,6 +695,24 @@ fn open_node(node: VfsNode, flags: usize) -> u64 {
             Some(fd) => fd as u64,
             None => errno(-24),
         },
+        VfsNode::DevDri => {
+            // open("/dev/dri/card0"): aloca um slot de arquivo DRM; o
+            // contexto virgl nasce no primeiro RESOURCE_CREATE.
+            match crate::drm::file_open() {
+                Some(slot) => {
+                    match unsafe {
+                        process::fd_alloc(process::FD_DRI as u8, slot as u16)
+                    } {
+                        Some(fd) => fd as u64,
+                        None => {
+                            crate::drm::file_close(slot);
+                            errno(-24)
+                        }
+                    }
+                }
+                None => errno(-24),
+            }
+        }
         VfsNode::DevInputEvent0 => {
             match unsafe { process::fd_alloc(process::FD_INPUT_EVENT0 as u8, 0) } {
                 Some(fd) => fd as u64,
@@ -890,6 +927,9 @@ fn do_ioctl_linux(fd: usize, cmd: usize, arg: usize) -> u64 {
     };
     if entry.kind as usize == process::FD_FB0 {
         return ioctl_fb_linux(fd, cmd, arg);
+    }
+    if entry.kind as usize == process::FD_DRI {
+        return crate::drm::ioctl_drm(entry.sock as usize, cmd, arg);
     }
     if entry.kind as usize == process::FD_TTY {
         return ioctl_vt_linux(cmd, arg);
@@ -1802,6 +1842,7 @@ fn do_statx(dirfd: usize, path_addr: usize, flags: usize, buf: usize) -> u64 {
         VfsNode::Dir(d) => (4096, 0o040755, 100 + d as u64, true),
         VfsNode::DevNull => (0, 0o020666, 300, false),
         VfsNode::DevFb0 => (0, 0o020600, 301, false),
+        VfsNode::DevDri => (0, 0o020660, 305, false),
         VfsNode::DevTty0 => (0, 0o020600, 302, false),
         VfsNode::DevInputEvent0 => (0, 0o020600, 303, false),
         VfsNode::DevPtmx => (0, 0o020666, 304, false),
@@ -1990,11 +2031,12 @@ pub fn linux_syscall_dispatch(
                 VfsNode::NotFound => errno(-2),
                 VfsNode::File(_) | VfsNode::Dir(_) | VfsNode::DevNull | VfsNode::DevFb0
                 | VfsNode::DevTty0 | VfsNode::DevInputEvent0 | VfsNode::DevPtmx
-                | VfsNode::DevPts(_) | VfsNode::ProcSelfExe => {
+                | VfsNode::DevPts(_) | VfsNode::DevDri | VfsNode::ProcSelfExe => {
                     if a2 & 2 != 0 {
                         // W_OK: FS somente-leitura (salvo /dev/null).
                         match node {
-                            VfsNode::DevNull | VfsNode::DevFb0 | VfsNode::DevTty0 => 0,
+                            VfsNode::DevNull | VfsNode::DevFb0 | VfsNode::DevTty0
+                            | VfsNode::DevDri => 0,
                             _ => errno(-30),
                         }
                     } else if a2 & 1 != 0 {
@@ -2253,6 +2295,7 @@ pub fn linux_syscall_dispatch(
                         k if k == process::FD_FILE => 0,
                         k if k == process::FD_DIR => 0,
                         k if k == process::FD_FB0 => 2,
+                        k if k == process::FD_DRI => 2,
                         k if k == process::FD_SOCKET => 2,
                         k if k == process::FD_MEMPOOL => 2,
                         k if k == process::FD_NULL => 2,

@@ -16,7 +16,7 @@ CFLAGS := -nostdlib -static -no-pie -Os -fno-stack-protector \
 LDFLAGS := -T link.ld
 
 # (binario, fonte, base)
-PROGS := shell.elf hello.elf linux-hello.elf linux-tls-test.elf epoll-test.elf
+PROGS := shell.elf hello.elf linux-hello.elf linux-tls-test.elf epoll-test.elf drm-test.elf
 
 all: $(PROGS:%=$(BUILD_DIR)/%) $(BUILD_DIR)/busybox x11
 
@@ -47,6 +47,10 @@ $(BUILD_DIR)/linux-tls-test.elf: linux-tls-test.c link.ld
 $(BUILD_DIR)/epoll-test.elf: epoll-test.c link.ld
 	@mkdir -p $(BUILD_DIR)
 	$(CC) $(CFLAGS) -Ttext=0x02700000 $(LDFLAGS) -o $@ epoll-test.c
+
+$(BUILD_DIR)/drm-test.elf: drm-test.c link.ld
+	@mkdir -p $(BUILD_DIR)
+	$(CC) $(CFLAGS) -Ttext=0x02800000 $(LDFLAGS) -o $@ drm-test.c
 
 # Alvos da Fase 6 (servidor X, WM, terminal) — adicionados depois.
 x11: $(BUILD_DIR)/x11.elf $(BUILD_DIR)/wm.elf $(BUILD_DIR)/term.elf

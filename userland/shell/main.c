@@ -217,7 +217,7 @@ static void fb_clear(void) {
 
 static void run_command(char *line) {
     if (streq(line, "help")) {
-        print("commands: help, version, fbtest, mouse, hello, linux, x11, xfbdev, openbox, gb, fork, busybox, exit\n");
+        print("commands: help, version, fbtest, mouse, hello, linux, x11, xfbdev, openbox, gb, drmtest, fork, busybox, exit\n");
         print("  gb [rom] — emulador Game Boy (padrao: /roms/dmg-acid2.gb)\n");
         print("  busybox [applet args...] — roda o BusyBox (ex.: busybox sh, busybox ls /bin)\n");
         fb_print("commands: help, version, fbtest, mouse, hello, linux, x11, fork, busybox, exit\n");
@@ -245,6 +245,12 @@ static void run_command(char *line) {
         char *argv[] = { "/bin/linux-tls-test", NULL };
         long r = sys_execve("/bin/linux-tls-test", argv);
         print("execve /bin/linux-tls-test falhou\n");
+        (void)r;
+    } else if (streq(line, "drmtest")) {
+        // Fase 7: teste do DRM minimo (/dev/dri/card0, virgl).
+        char *argv[] = { "/bin/drm-test", NULL };
+        long r = sys_execve("/bin/drm-test", argv);
+        print("execve /bin/drm-test falhou\n");
         (void)r;
     } else if (streq(line, "x11")) {
         char *argv[] = { "/bin/x11", NULL };

@@ -413,6 +413,7 @@ pub(crate) fn do_read(fd: usize, buf_addr: usize, count: usize) -> usize {
             }
             k if k == process::FD_NULL => return 0,
             k if k == process::FD_DIR => return errno(-21), // EISDIR
+            k if k == process::FD_DRI => return errno(-11), // EAGAIN: sem eventos
             k if k == process::FD_STD => {
                 // stdio duplicado (dup2): sock = fd original.
                 // stdin (0) le do teclado; stdout/stderr -> EBADF.
@@ -437,8 +438,6 @@ pub(crate) fn do_read(fd: usize, buf_addr: usize, count: usize) -> usize {
         if !is_dup_stdin {
             return errno(-9);
         }
-    }
-        return errno(-9);
     }
     // Respostas injetadas (ex.: DSR `ESC[{row};{col}R`) vão primeiro,
     // sem esperar o teclado.
@@ -611,6 +610,11 @@ pub(crate) fn do_mmap(
     match unsafe { process::fd_get(fd) } {
         Some(entry) if entry.kind as usize == process::FD_FB0 => {
             crate::drivers::vesa::mmap(off, len)
+        }
+        Some(entry) if entry.kind as usize == process::FD_DRI => {
+            // Fase 7: o offset veio do VIRTGPU_MAP e codifica
+            // (slot do arquivo, handle GEM); devolve a base do BO.
+            crate::drm::mmap_lookup(off, len)
         }
         Some(entry) if entry.kind as usize == process::FD_MEMPOOL => {
             // memfd: garante o tamanho e devolve a base (+ offset).

@@ -36,18 +36,50 @@ const CURSOR_SIZE: usize = 64;
 
 const CMD_GET_DISPLAY_INFO: u32 = 0x0100;
 const CMD_RESOURCE_CREATE_2D: u32 = 0x0101;
+const CMD_RESOURCE_UNREF: u32 = 0x0102;
 const CMD_SET_SCANOUT: u32 = 0x0103;
 const CMD_RESOURCE_FLUSH: u32 = 0x0104;
 const CMD_TRANSFER_TO_HOST_2D: u32 = 0x0105;
 const CMD_RESOURCE_ATTACH_BACKING: u32 = 0x0106;
+const CMD_GET_CAPSET_INFO: u32 = 0x0108;
+const CMD_GET_CAPSET: u32 = 0x0109;
 const CMD_UPDATE_CURSOR: u32 = 0x0107;
 const CMD_MOVE_CURSOR: u32 = 0x0108;
 
+// Fase 7 (virgl): comandos 3D (linux/virtio_gpu.h).
+const CMD_CTX_CREATE: u32 = 0x0200;
+const CMD_CTX_DESTROY: u32 = 0x0201;
+const CMD_CTX_ATTACH_RESOURCE: u32 = 0x0202;
+const CMD_CTX_DETACH_RESOURCE: u32 = 0x0203;
+const CMD_RESOURCE_CREATE_3D: u32 = 0x0204;
+const CMD_TRANSFER_TO_HOST_3D: u32 = 0x0205;
+const CMD_TRANSFER_FROM_HOST_3D: u32 = 0x0206;
+const CMD_SUBMIT_3D: u32 = 0x0207;
+
 const RESP_OK_NODATA: u32 = 0x1100;
 const RESP_OK_DISPLAY_INFO: u32 = 0x1101;
+const RESP_OK_CAPSET_INFO: u32 = 0x1102;
+const RESP_OK_CAPSET: u32 = 0x1103;
+const RESP_ERR_UNSPEC: u32 = 0x1200;
+const RESP_ERR_OUT_OF_MEMORY: u32 = 0x1201;
+const RESP_ERR_INVALID_RESOURCE_ID: u32 = 0x1202;
+const RESP_ERR_INVALID_CONTEXT_ID: u32 = 0x1203;
+const RESP_ERR_INVALID_PARAMETER: u32 = 0x1204;
 const RESP_OK_FENCE: u32 = 0x1300;
 const FLAG_FENCE: u32 = 1;
 const FORMAT_B8G8R8A8_UNORM: u32 = 1;
+
+// Capsets (virtio_gpu.h): 1 = virgl.
+const CAPSET_VIRGL: u32 = 1;
+
+// Feature bits do virtio-gpu (virtio spec / linux/virtio_gpu.h).
+// Fase 7 (virgl): o bit 0 (VIRGL) so e oferecido com dispositivo GL
+// (-device virtio-gpu-gl-pci); com -vga virtio (2D) ele nao aparece.
+const F_VIRGL: u32 = 1 << 0;
+const F_EDID: u32 = 1 << 1;
+const F_RESOURCE_UUID: u32 = 1 << 2;
+const F_RESOURCE_BLOB: u32 = 1 << 3;
+const F_CONTEXT_INIT: u32 = 1 << 4;
 
 // Offsets do common config (VirtIO-PCI moderno).
 const COMMON_DEVICE_FEATURE_SELECT: u32 = 0;
@@ -188,6 +220,127 @@ struct ResourceFlush {
     padding: u32,
 }
 
+// --- Fase 7 (virgl): estruturas 3D (linux/virtio_gpu.h) ---
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct GetCapsetInfo {
+    hdr: CtrlHdr,
+    capset_index: u32,
+    padding: u32,
+}
+const _: () = assert!(core::mem::size_of::<GetCapsetInfo>() == 32);
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct RespCapsetInfo {
+    hdr: CtrlHdr,
+    capset_id: u32,
+    capset_max_version: u32,
+    capset_max_size: u32,
+    padding: u32,
+}
+const _: () = assert!(core::mem::size_of::<RespCapsetInfo>() == 40);
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct GetCapset {
+    hdr: CtrlHdr,
+    capset_id: u32,
+    capset_version: u32,
+}
+const _: () = assert!(core::mem::size_of::<GetCapset>() == 32);
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct CtxCreate {
+    hdr: CtrlHdr,
+    nlen: u32,
+    context_init: u32,
+    debug_name: [u8; 64],
+}
+impl Default for CtxCreate {
+    fn default() -> Self {
+        CtxCreate {
+            hdr: CtrlHdr::default(),
+            nlen: 0,
+            context_init: 0,
+            debug_name: [0; 64],
+        }
+    }
+}
+const _: () = assert!(core::mem::size_of::<CtxCreate>() == 96);
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct CtxResource {
+    hdr: CtrlHdr,
+    resource_id: u32,
+    padding: u32,
+}
+const _: () = assert!(core::mem::size_of::<CtxResource>() == 32);
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct ResourceCreate3d {
+    hdr: CtrlHdr,
+    resource_id: u32,
+    target: u32,
+    format: u32,
+    bind: u32,
+    width: u32,
+    height: u32,
+    depth: u32,
+    array_size: u32,
+    last_level: u32,
+    nr_samples: u32,
+    flags: u32,
+    padding: u32,
+}
+const _: () = assert!(core::mem::size_of::<ResourceCreate3d>() == 72);
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct Box3d {
+    x: u32,
+    y: u32,
+    z: u32,
+    w: u32,
+    h: u32,
+    d: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct TransferHost3d {
+    hdr: CtrlHdr,
+    b: Box3d,
+    offset: u64,
+    resource_id: u32,
+    level: u32,
+    stride: u32,
+    layer_stride: u32,
+}
+const _: () = assert!(core::mem::size_of::<TransferHost3d>() == 72);
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct Submit3d {
+    hdr: CtrlHdr,
+    size: u32,
+    padding: u32,
+}
+const _: () = assert!(core::mem::size_of::<Submit3d>() == 32);
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct ResourceUnref {
+    hdr: CtrlHdr,
+    resource_id: u32,
+    padding: u32,
+}
+const _: () = assert!(core::mem::size_of::<ResourceUnref>() == 32);
+
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 struct CursorPos {
@@ -321,6 +474,13 @@ static mut CURSOR_READY: bool = false;
 static mut CURSOR_LAST_X: i32 = -1;
 static mut CURSOR_LAST_Y: i32 = -1;
 static mut READY: bool = false;
+
+/// Fase 7: o dispositivo ofereceu VIRTIO_GPU_F_VIRGL? (so com
+/// dispositivo GL; com -vga virtio 2D o bit nao vem.) Setado no
+/// init() apos a leitura das features; o DRM/teste le via
+/// `virgl_offered()`. Nao e "aceleracao funcionando": so diz que o
+/// host oferece 3D.
+static mut VIRGL_OFFERED: bool = false;
 
 // Buffers de comando/resposta (estaticos, como no C).
 static mut DISPLAY_REQ: CtrlHdr = CtrlHdr {
@@ -517,60 +677,121 @@ fn next_fence() -> u64 {
     }
 }
 
-fn vg_cmd(cmd: *mut u8, cmd_len: u32, resp: *mut u8, resp_len: u32) -> i32 {
+/// Trava da fila de controle (Fase 7): o flush 2D (tick_hook /
+/// init_thread) e os submits 3D (ioctl DRM) compartilham a mesma
+/// CTRLQ. Sem ela, um submit intercalado no meio de um vg_cmd
+/// corrompe a fila — mesma classe de bug do `linux_frame` de 2026-12-04.
+/// try_lock: quem chega segundo desiste (retorna -1) em vez de girar —
+/// girar num spinlock com escalonador cooperativo trava tudo.
+/// (O FlushGuard do scanout_flush continua existindo: ele serializa
+/// flushes entre si; este lock serializa cadeias de comando.)
+static CTRLQ_BUSY: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
+struct CtrlqGuard;
+impl CtrlqGuard {
+    fn try_acquire() -> Option<CtrlqGuard> {
+        if CTRLQ_BUSY
+            .compare_exchange(
+                false,
+                true,
+                core::sync::atomic::Ordering::Acquire,
+                core::sync::atomic::Ordering::Relaxed,
+            )
+            .is_ok()
+        {
+            Some(CtrlqGuard)
+        } else {
+            None
+        }
+    }
+}
+impl Drop for CtrlqGuard {
+    fn drop(&mut self) {
+        CTRLQ_BUSY.store(false, core::sync::atomic::Ordering::Release);
+    }
+}
+
+/// Cadeia de comando na CTRLQ com ate 3 descritores: comando
+/// (device-read), dados opcionais (device-read, ex.: o stream de
+/// comandos virgl do SUBMIT_3D) e resposta (device-write).
+/// Fase 7: o `vg_cmd` antigo so sabia 2 descritores; o SUBMIT_3D
+/// precisa de 3. Retorna 0 ou -1 (timeout / sem descritor / lock
+/// ocupado). No timeout NAO libera os descritores (ver vg_cmd).
+fn vg_cmd_chain(
+    cmd: *mut u8,
+    cmd_len: u32,
+    data: *mut u8,
+    data_len: u32,
+    resp: *mut u8,
+    resp_len: u32,
+) -> i32 {
+    let _guard = match CtrlqGuard::try_acquire() {
+        Some(g) => g,
+        None => return -1, // outra cadeia em andamento; o chamador retenta
+    };
     unsafe {
         let vq = &mut *core::ptr::addr_of_mut!(CTRLQ);
         let d = vq_alloc_desc(vq);
         if d < 0 {
             return -1;
         }
-        let desc = &mut *vq.desc.add(d as usize);
+        let mut ids: [i32; 3] = [d, -1, -1];
+        // Aloca os descritores antes de escrever qualquer um, para
+        // nao deixar a fila pela metade em caso de falta.
+        if !data.is_null() {
+            let dd = vq_alloc_desc(vq);
+            if dd < 0 || dd == d {
+                vq_free_desc(vq, d);
+                return -1;
+            }
+            ids[1] = dd;
+        }
+        if !resp.is_null() {
+            let rd = vq_alloc_desc(vq);
+            if rd < 0 || rd == d || rd == ids[1] {
+                vq_free_desc(vq, d);
+                if ids[1] >= 0 {
+                    vq_free_desc(vq, ids[1]);
+                }
+                return -1;
+            }
+            ids[2] = rd;
+        }
+        let desc = &mut *vq.desc.add(ids[0] as usize);
         desc.addr = cmd as u64;
         desc.len = cmd_len;
         desc.flags = 0;
         desc.next = 0;
-        let mut rd: i32 = -1;
-        if !resp.is_null() {
-            rd = vq_alloc_desc(vq);
-            if rd < 0 {
-                vq_free_desc(vq, d);
-                return -1;
-            }
-            // d==rd nao pode acontecer (a free-list nao tem duplicado
-            // e o alloc nao devolve o mesmo id duas vezes); se acontecer,
-            // o rdesc sobrescreveria o desc do comando. Failsafe.
-            if rd == d {
-                serial_write_str("[VG] alloc d==rd, abortando cmd\n");
-                vq_free_desc(vq, d);
-                return -1;
-            }
-            let rdesc = &mut *vq.desc.add(rd as usize);
+        // Encadeia os descritores presentes em ordem: cmd -> data? -> resp?
+        // (ids[1] pode ser -1 quando nao ha data mas ha resp: o next do
+        // cmd aponta direto para o resp, nunca para um slot vazio.)
+        let mut chain: [i32; 3] = [ids[0], -1, -1];
+        let mut nchain = 1usize;
+        if ids[1] >= 0 {
+            chain[nchain] = ids[1];
+            nchain += 1;
+            let ddesc = &mut *vq.desc.add(ids[1] as usize);
+            ddesc.addr = data as u64;
+            ddesc.len = data_len;
+            ddesc.flags = 0;
+            ddesc.next = 0;
+        }
+        if ids[2] >= 0 {
+            chain[nchain] = ids[2];
+            nchain += 1;
+            let rdesc = &mut *vq.desc.add(ids[2] as usize);
             rdesc.addr = resp as u64;
             rdesc.len = resp_len;
             rdesc.flags = 2; // DEVICE_WRITE
             rdesc.next = 0;
-            desc.flags = 1; // NEXT
-            desc.next = rd as u16;
+        }
+        for i in 0..nchain - 1 {
+            let dd = &mut *vq.desc.add(chain[i] as usize);
+            dd.flags = 1; // NEXT
+            dd.next = chain[i + 1] as u16;
         }
         vq_post_head(vq, d as u16);
-        // Diagnostico (2026-12-04): TRANSFER pendente com next=0xFFFF
-        // trava a fila e o display. Loga o que o vg_cmd postou.
-        {
-            let dd = &*vq.desc.add(d as usize);
-            serial_write_str("[VG] cmd d=");
-            serial_write_num(d as usize);
-            serial_write_str(" rd=");
-            serial_write_num(rd as usize);
-            serial_write_str(" addr=0x");
-            log_hex(dd.addr as u32);
-            serial_write_str(" len=");
-            serial_write_num(dd.len as usize);
-            serial_write_str(" flags=");
-            serial_write_num(dd.flags as usize);
-            serial_write_str(" next=");
-            serial_write_num(dd.next as usize);
-            serial_write_str("\n");
-        }
         // Espera a completion DESTE comando (wid == d). Sem isso, uma
         // completion tardia de um comando anterior que deu timeout era
         // confundida com a do comando atual: o vg_cmd liberava d/rd
@@ -587,7 +808,7 @@ fn vg_cmd(cmd: *mut u8, cmd_len: u32, resp: *mut u8, resp_len: u32) -> i32 {
                 // completar o comando DEPOIS (a completion chega na proxima
                 // chamada) — o descritor liberado seria realocado e o
                 // dispositivo escreveria a resposta num buffer em uso,
-                // corrompendo a fila. O vazamento (2 descritores por
+                // corrompendo a fila. O vazamento (2-3 descritores por
                 // timeout) e aceitavel: a fila tem 256 e timeout e raro.
                 return -1;
             }
@@ -597,12 +818,24 @@ fn vg_cmd(cmd: *mut u8, cmd_len: u32, resp: *mut u8, resp_len: u32) -> i32 {
             // Completion velha de comando anterior (timeout): ignora e
             // continua esperando a nossa. Nao libera nada aqui.
         }
-        vq_free_desc(vq, d);
-        if rd >= 0 {
-            vq_free_desc(vq, rd);
+        for id in ids {
+            if id >= 0 {
+                vq_free_desc(vq, id);
+            }
         }
         0
     }
+}
+
+fn vg_cmd(cmd: *mut u8, cmd_len: u32, resp: *mut u8, resp_len: u32) -> i32 {
+    vg_cmd_chain(
+        cmd,
+        cmd_len,
+        core::ptr::null_mut(),
+        0,
+        resp,
+        resp_len,
+    )
 }
 
 fn vg_cmd_checked(
@@ -820,6 +1053,377 @@ pub fn cursor_ready() -> bool {
 
 pub fn ready() -> bool {
     unsafe { READY }
+}
+
+/// Fase 7: o dispositivo ofereceu VIRTIO_GPU_F_VIRGL?
+pub fn virgl_offered() -> bool {
+    unsafe { VIRGL_OFFERED }
+}
+
+/// Cache do capset virgl (Fase 7), lido no init() quando VIRGL foi
+/// oferecido. O `DRM_IOCTL_VIRTGPU_GET_CAPS` copia daqui.
+static mut CAPSET_DATA: [u8; 1024] = [0; 1024];
+static mut CAPSET_SIZE: usize = 0;
+static mut CAPSET_ID: u32 = 0;
+static mut CAPSET_VERSION: u32 = 0;
+
+/// Bytes do capset virgl (id 1), ou None se nao foi lido.
+pub fn capset(id: u32) -> Option<&'static [u8]> {
+    unsafe {
+        if id == CAPSET_ID && CAPSET_SIZE > 0 {
+            Some(&CAPSET_DATA[..CAPSET_SIZE])
+        } else {
+            None
+        }
+    }
+}
+
+pub fn capset_version() -> u32 {
+    unsafe { CAPSET_VERSION }
+}
+
+/// Resposta do GET_CAPSET (hdr + dados): buffer estatico, nunca na
+/// stack (ver scanout_flush: buffer de DMA na stack nao e visto de
+/// forma estavel pelo dispositivo).
+static mut CAPSET_RESP: [u8; 24 + 1024] = [0; 24 + 1024];
+
+/// Le o capset virgl no init (so quando VIRGL foi negociado).
+/// Nao falha o boot: se o host nao responder, o capset fica vazio e
+/// o DRM reporta 3D indisponivel.
+fn fetch_capset() {
+    unsafe {
+        let mut info = GetCapsetInfo::default();
+        let mut info_resp = RespCapsetInfo::default();
+        info.hdr.ty = CMD_GET_CAPSET_INFO;
+        info.capset_index = 0;
+        if vg_cmd_checked(
+            &mut info as *mut _ as *mut u8,
+            core::mem::size_of::<GetCapsetInfo>() as u32,
+            &mut info_resp as *mut _ as *mut u8,
+            core::mem::size_of::<RespCapsetInfo>() as u32,
+            RESP_OK_CAPSET_INFO,
+        ) < 0
+        {
+            serial_write_str("[VG] GET_CAPSET_INFO failed\n");
+            return;
+        }
+        serial_write_str("[VG] capset id=");
+        serial_write_num(info_resp.capset_id as usize);
+        serial_write_str(" ver=");
+        serial_write_num(info_resp.capset_max_version as usize);
+        serial_write_str(" size=");
+        serial_write_num(info_resp.capset_max_size as usize);
+        serial_write_str("\n");
+        if info_resp.capset_id != CAPSET_VIRGL
+            || info_resp.capset_max_size == 0
+            || info_resp.capset_max_size as usize > 1024
+        {
+            serial_write_str("[VG] capset virgl ausente\n");
+            return;
+        }
+        let ver = if info_resp.capset_max_version < 1 {
+            1
+        } else {
+            info_resp.capset_max_version
+        };
+        let mut get = GetCapset::default();
+        get.hdr.ty = CMD_GET_CAPSET;
+        get.capset_id = CAPSET_VIRGL;
+        get.capset_version = ver;
+        let resp = &mut *core::ptr::addr_of_mut!(CAPSET_RESP);
+        for b in resp.iter_mut() {
+            *b = 0;
+        }
+        if vg_cmd_checked(
+            &mut get as *mut _ as *mut u8,
+            core::mem::size_of::<GetCapset>() as u32,
+            resp.as_mut_ptr(),
+            (24 + info_resp.capset_max_size) as u32,
+            RESP_OK_CAPSET,
+        ) < 0
+        {
+            serial_write_str("[VG] GET_CAPSET failed\n");
+            return;
+        }
+        let n = info_resp.capset_max_size as usize;
+        core::ptr::copy_nonoverlapping(
+            resp.as_ptr().add(24),
+            CAPSET_DATA.as_mut_ptr(),
+            n,
+        );
+        CAPSET_SIZE = n;
+        CAPSET_ID = CAPSET_VIRGL;
+        CAPSET_VERSION = ver;
+        serial_write_str("[VG] capset virgl cached\n");
+    }
+}
+
+// --- API 3D (Fase 7) para a camada DRM (`src/kernel/drm.rs`) ---
+// Todos os comandos passam pela mesma CTRLQ (nao ha terceira fila).
+// `ctx_id` e `res_id` sao escolhidos pelo kernel (nunca pelo
+// userspace) — ver o desenho em docs/drivers/virtio_gpu.rs.md.
+
+pub fn ctx_create(ctx_id: u32) -> i32 {
+    let mut cmd = CtxCreate::default();
+    let mut resp = CtrlHdr::default();
+    cmd.hdr.ty = CMD_CTX_CREATE;
+    cmd.hdr.flags = FLAG_FENCE;
+    cmd.hdr.fence_id = next_fence();
+    cmd.hdr.context_id = ctx_id;
+    cmd.nlen = 0;
+    cmd.context_init = 0; // virgl classico (sem CONTEXT_INIT negociado)
+    vg_cmd_checked(
+        &mut cmd as *mut _ as *mut u8,
+        core::mem::size_of::<CtxCreate>() as u32,
+        &mut resp as *mut _ as *mut u8,
+        core::mem::size_of::<CtrlHdr>() as u32,
+        RESP_OK_NODATA,
+    )
+}
+
+pub fn ctx_destroy(ctx_id: u32) -> i32 {
+    let mut cmd = CtrlHdr::default();
+    let mut resp = CtrlHdr::default();
+    cmd.ty = CMD_CTX_DESTROY;
+    cmd.flags = FLAG_FENCE;
+    cmd.fence_id = next_fence();
+    cmd.context_id = ctx_id;
+    vg_cmd_checked(
+        &mut cmd as *mut _ as *mut u8,
+        core::mem::size_of::<CtrlHdr>() as u32,
+        &mut resp as *mut _ as *mut u8,
+        core::mem::size_of::<CtrlHdr>() as u32,
+        RESP_OK_NODATA,
+    )
+}
+
+fn ctx_resource(cmd_ty: u32, ctx_id: u32, res_id: u32) -> i32 {
+    let mut cmd = CtxResource::default();
+    let mut resp = CtrlHdr::default();
+    cmd.hdr.ty = cmd_ty;
+    cmd.hdr.flags = FLAG_FENCE;
+    cmd.hdr.fence_id = next_fence();
+    cmd.hdr.context_id = ctx_id;
+    cmd.resource_id = res_id;
+    vg_cmd_checked(
+        &mut cmd as *mut _ as *mut u8,
+        core::mem::size_of::<CtxResource>() as u32,
+        &mut resp as *mut _ as *mut u8,
+        core::mem::size_of::<CtrlHdr>() as u32,
+        RESP_OK_NODATA,
+    )
+}
+
+pub fn ctx_attach_resource(ctx_id: u32, res_id: u32) -> i32 {
+    ctx_resource(CMD_CTX_ATTACH_RESOURCE, ctx_id, res_id)
+}
+
+pub fn ctx_detach_resource(ctx_id: u32, res_id: u32) -> i32 {
+    ctx_resource(CMD_CTX_DETACH_RESOURCE, ctx_id, res_id)
+}
+
+pub fn resource_create_3d(
+    res_id: u32,
+    target: u32,
+    format: u32,
+    bind: u32,
+    width: u32,
+    height: u32,
+    depth: u32,
+    array_size: u32,
+    last_level: u32,
+    nr_samples: u32,
+    flags: u32,
+) -> i32 {
+    let mut cmd = ResourceCreate3d::default();
+    let mut resp = CtrlHdr::default();
+    cmd.hdr.ty = CMD_RESOURCE_CREATE_3D;
+    cmd.hdr.flags = FLAG_FENCE;
+    cmd.hdr.fence_id = next_fence();
+    cmd.resource_id = res_id;
+    cmd.target = target;
+    cmd.format = format;
+    cmd.bind = bind;
+    cmd.width = width;
+    cmd.height = height;
+    cmd.depth = depth;
+    cmd.array_size = array_size;
+    cmd.last_level = last_level;
+    cmd.nr_samples = nr_samples;
+    cmd.flags = flags;
+    vg_cmd_checked(
+        &mut cmd as *mut _ as *mut u8,
+        core::mem::size_of::<ResourceCreate3d>() as u32,
+        &mut resp as *mut _ as *mut u8,
+        core::mem::size_of::<CtrlHdr>() as u32,
+        RESP_OK_NODATA,
+    )
+}
+
+/// Anexa backing de memoria do guest a um recurso 3D (1 entrada).
+/// `addr`/`len` sao enderecos do kernel (arena anonima), nunca
+/// ponteiros de usuario crus.
+pub fn resource_attach_backing(res_id: u32, addr: u64, len: u32) -> i32 {
+    let mut cmd = AttachBacking::default();
+    let mut resp = CtrlHdr::default();
+    cmd.hdr.ty = CMD_RESOURCE_ATTACH_BACKING;
+    cmd.hdr.flags = FLAG_FENCE;
+    cmd.hdr.fence_id = next_fence();
+    cmd.resource_id = res_id;
+    cmd.nr_entries = 1;
+    cmd.entries[0].addr = addr;
+    cmd.entries[0].length = len;
+    vg_cmd_checked(
+        &mut cmd as *mut _ as *mut u8,
+        core::mem::size_of::<AttachBacking>() as u32,
+        &mut resp as *mut _ as *mut u8,
+        core::mem::size_of::<CtrlHdr>() as u32,
+        RESP_OK_NODATA,
+    )
+}
+
+pub fn resource_unref(res_id: u32) -> i32 {
+    let mut cmd = ResourceUnref::default();
+    let mut resp = CtrlHdr::default();
+    cmd.hdr.ty = CMD_RESOURCE_UNREF;
+    cmd.hdr.flags = FLAG_FENCE;
+    cmd.hdr.fence_id = next_fence();
+    cmd.resource_id = res_id;
+    vg_cmd_checked(
+        &mut cmd as *mut _ as *mut u8,
+        core::mem::size_of::<ResourceUnref>() as u32,
+        &mut resp as *mut _ as *mut u8,
+        core::mem::size_of::<CtrlHdr>() as u32,
+        RESP_OK_NODATA,
+    )
+}
+
+fn transfer_host_3d(
+    to_host: bool,
+    res_id: u32,
+    x: u32,
+    y: u32,
+    z: u32,
+    w: u32,
+    h: u32,
+    d: u32,
+    offset: u64,
+    level: u32,
+    stride: u32,
+    layer_stride: u32,
+) -> i32 {
+    let mut cmd = TransferHost3d::default();
+    let mut resp = CtrlHdr::default();
+    cmd.hdr.ty = if to_host {
+        CMD_TRANSFER_TO_HOST_3D
+    } else {
+        CMD_TRANSFER_FROM_HOST_3D
+    };
+    cmd.hdr.flags = FLAG_FENCE;
+    cmd.hdr.fence_id = next_fence();
+    cmd.b.x = x;
+    cmd.b.y = y;
+    cmd.b.z = z;
+    cmd.b.w = w;
+    cmd.b.h = h;
+    cmd.b.d = d;
+    cmd.offset = offset;
+    cmd.resource_id = res_id;
+    cmd.level = level;
+    cmd.stride = stride;
+    cmd.layer_stride = layer_stride;
+    vg_cmd_checked(
+        &mut cmd as *mut _ as *mut u8,
+        core::mem::size_of::<TransferHost3d>() as u32,
+        &mut resp as *mut _ as *mut u8,
+        core::mem::size_of::<CtrlHdr>() as u32,
+        RESP_OK_NODATA,
+    )
+}
+
+pub fn transfer_to_host_3d(
+    res_id: u32,
+    x: u32,
+    y: u32,
+    z: u32,
+    w: u32,
+    h: u32,
+    d: u32,
+    offset: u64,
+    level: u32,
+    stride: u32,
+    layer_stride: u32,
+) -> i32 {
+    transfer_host_3d(
+        true, res_id, x, y, z, w, h, d, offset, level, stride, layer_stride,
+    )
+}
+
+pub fn transfer_from_host_3d(
+    res_id: u32,
+    x: u32,
+    y: u32,
+    z: u32,
+    w: u32,
+    h: u32,
+    d: u32,
+    offset: u64,
+    level: u32,
+    stride: u32,
+    layer_stride: u32,
+) -> i32 {
+    transfer_host_3d(
+        false, res_id, x, y, z, w, h, d, offset, level, stride, layer_stride,
+    )
+}
+
+/// Submete um stream de comandos virgl ao contexto 3D.
+/// `data`/`len` apontam para um buffer do KERNEL (staging do DRM),
+/// nunca para memoria de usuario: o dispositivo le via DMA enquanto
+/// o `vq_wait` cede a CPU. `size` e o tamanho em bytes do stream.
+pub fn submit_3d(ctx_id: u32, data: *mut u8, len: u32) -> i32 {
+    let mut cmd = Submit3d::default();
+    let mut resp = CtrlHdr::default();
+    cmd.hdr.ty = CMD_SUBMIT_3D;
+    cmd.hdr.flags = FLAG_FENCE;
+    cmd.hdr.fence_id = next_fence();
+    cmd.hdr.context_id = ctx_id;
+    cmd.size = len;
+    let rc = vg_cmd_chain(
+        &mut cmd as *mut _ as *mut u8,
+        core::mem::size_of::<Submit3d>() as u32,
+        data,
+        len,
+        &mut resp as *mut _ as *mut u8,
+        core::mem::size_of::<CtrlHdr>() as u32,
+    );
+    if rc < 0 {
+        return -1;
+    }
+    if resp.ty != RESP_OK_NODATA {
+        serial_write_str("[VG] SUBMIT_3D resp=0x");
+        log_hex(resp.ty);
+        serial_write_str("\n");
+        return -1;
+    }
+    if resp.flags & FLAG_FENCE == 0 || resp.fence_id != cmd.hdr.fence_id {
+        serial_write_str("[VG] SUBMIT_3D fence mismatch\n");
+        return -1;
+    }
+    0
+}
+
+/// Mapeia um codigo de resposta de erro do virtio-gpu para errno
+/// Linux (para os ioctls DRM devolverem algo significativo).
+pub fn resp_errno(resp_ty: u32) -> i32 {
+    match resp_ty {
+        RESP_ERR_OUT_OF_MEMORY => -12,        // ENOMEM
+        RESP_ERR_INVALID_RESOURCE_ID => -2,   // ENOENT
+        RESP_ERR_INVALID_CONTEXT_ID => -2,    // ENOENT
+        RESP_ERR_INVALID_PARAMETER => -22,    // EINVAL
+        RESP_ERR_UNSPEC => -5,                // EIO
+        _ => -5,
+    }
 }
 
 pub fn scanout_addr() -> u64 {
@@ -1082,8 +1686,30 @@ pub fn init(initial_x: i32, initial_y: i32) -> i32 {
     serial_write_str("[VG] features=0x");
     log_hex(features);
     serial_write_str("\n");
+    // Fase 7: registra se o host oferece 3D (virgl). Negocia uma
+    // allow-list explicita (antes aceitava TODAS as features do device
+    // de volta, como o C): VIRGL + EDID + os bits de transporte que o
+    // driver ja usa (INDIRECT_DESC=28, EVENT_IDX=29). Com -vga virtio
+    // o device oferece 0x30000002 (bits 1,28,29) e o resultado e
+    // identico ao de antes; com dispositivo GL, o bit 0 (VIRGL) entra.
+    // Nao negociar RESOURCE_BLOB (3) nem CONTEXT_INIT (4) na Fase 7
+    // v1: eles selecionam outra ABI de userspace (Venus/blob); o alvo
+    // e o virgl classico (CTX_CREATE + EXECBUFFER).
+    let offered_features = features;
+    let want_features: u32 =
+        F_VIRGL | F_EDID | (1 << 28) | (1 << 29);
+    let negotiated = offered_features & want_features;
+    unsafe {
+        VIRGL_OFFERED = negotiated & F_VIRGL != 0;
+    }
+    if unsafe { VIRGL_OFFERED } {
+        serial_write_str("[VG] virgl offered (3D)\n");
+    } else {
+        serial_write_str("[VG] virgl NOT offered (2D only)\n");
+    }
+    let _ = (F_RESOURCE_UUID, F_RESOURCE_BLOB, F_CONTEXT_INIT);
     vc_w32(COMMON_DRIVER_FEATURE_SELECT, 0);
-    vc_w32(COMMON_DRIVER_FEATURE, features);
+    vc_w32(COMMON_DRIVER_FEATURE, negotiated);
     vc_w8(COMMON_DEVICE_STATUS, STATUS_ACK | STATUS_DRIVER | STATUS_FEATURES_OK);
     if vc_r8(COMMON_DEVICE_STATUS) & STATUS_FEATURES_OK == 0 {
         serial_write_str("[VG] FEATURES_OK failed\n");
@@ -1234,6 +1860,11 @@ pub fn init(initial_x: i32, initial_y: i32) -> i32 {
     }
     if cursor_setup(initial_x, initial_y) < 0 {
         return -1;
+    }
+    // Fase 7: se o host oferece virgl, le e guarda o capset (o DRM
+    // devolve ele no GET_CAPS). Nao falha o boot se nao responder.
+    if virgl_offered() {
+        fetch_capset();
     }
     unsafe {
         READY = true;
