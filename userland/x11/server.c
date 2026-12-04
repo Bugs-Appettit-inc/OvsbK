@@ -345,7 +345,8 @@ static void pix_char(Win *w, int x, int y, char c, unsigned int fg,
     for (int row = 0; row < 8; row++) {
         unsigned char bits = g[row];
         for (int col = 0; col < 8; col++) {
-            if (bits & (0x80 >> col))
+            // Fonte LSB-first: bit 0 = coluna da esquerda.
+            if (bits & (1u << col))
                 pix_pixel(w, x + col, y + row, fg);
             else if (bg != 0xFFFFFFFFu)
                 pix_pixel(w, x + col, y + row, bg);
@@ -427,7 +428,8 @@ static void draw_frame(Win *w) {
             for (int row = 0; row < 8; row++) {
                 unsigned char bits = g[row];
                 for (int col = 0; col < 8; col++) {
-                    if (bits & (0x80 >> col)) {
+                    // Fonte LSB-first: bit 0 = coluna da esquerda.
+                    if (bits & (1u << col)) {
                         int px = cx + col, py = cy + row;
                         if (px >= 0 && px < (int)g_screen_w && py >= 0 &&
                             py < (int)g_screen_h)

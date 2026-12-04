@@ -83,13 +83,17 @@ static void fail(int step, long e) {
 #define PIPE_FORMAT_B8G8R8A8_UNORM 1
 #define PIPE_BIND_RT_SV 0xA
 
-// Virgl: cabecalho do comando = (tamanho em dwords << 16) | opcode.
-// Experimento: NOP puro (0x00010000) foi rejeitado pelo vrend com
-// "Illegal command buffer 0" — testa um CLEAR real (opcode 7).
-#define VIRGL_CLEAR_LEN 8
-static unsigned int virgl_clear[VIRGL_CLEAR_LEN] = {
-    0x00080007U, 1, 0x3F800000U, 0, 0, 0x3F800000U, 0x3F800000U, 0
-};
+// Virgl: cabecalho do comando = (tamanho em dwords << 16) | opcode,
+// onde o tamanho e o numero de dwords DEPOIS do cabecalho (o vrend
+// avanca len+1). O NOP e um unico dword 0x00000000 (len=0, opcode 0)
+// e despacha para um handler dummy no vrend — e o check de submit
+// sem precisar de framebuffer.
+// (Um CLEAR real foi testado: despacha, mas o vrend falha com
+// GL_INVALID_FRAMEBUFFER_OPERATION (1286) porque nenhum render
+// target esta ligado no contexto — esperado sem framebuffer; a
+// renderizacao de verdade e trabalho do cliente Mesa.)
+#define VIRGL_NOP_LEN 1
+static unsigned int virgl_nop[VIRGL_NOP_LEN] = { 0x00000000U };
 
 __attribute__((used)) void _start(void) {
     static char namebuf[32];
@@ -134,13 +138,18 @@ __attribute__((used)) void _start(void) {
     if (namebuf[0] != 'v' || namebuf[1] != 'i' || namebuf[9] != 'u')
         fail(2, -100);
 
-    // 3. GETPARAM VIRTGPU_PARAM_3D_FEATURES (1)
+    // 3. GETPARAM VIRTGPU_PARAM_3D_FEATURES (1). O campo `value` do
+    // struct e um PONTEIRO p/ onde o kernel escreve o valor (o driver
+    // real faz copy_to_user do int p/ esse endereco); ler gp[1] depois
+    // do ioctl da o endereco, nao o valor.
+    static unsigned long gp_val;
     gp[0] = 1;
-    gp[1] = 0;
+    gp[1] = (long)&gp_val;
+    gp_val = 0;
     r = sys3(16, fd, (long)DRM_IOCTL_VIRTGPU_GETPARAM, (long)gp);
     if (r < 0)
         fail(3, r);
-    if (gp[1] == 0) {
+    if (gp_val == 0) {
         put("drm-test: host sem virgl (rode com -device "
             "virtio-gpu-gl-pci + display GL)\n");
         sys1(231, 3);
@@ -178,21 +187,23 @@ __attribute__((used)) void _start(void) {
         fail(5, -101);
     if (rc[11] == 0)
         fail(5, -102); // res_handle
-    size = ((unsigned long *)rc)[6]; // size @48
+    size = rc[12]; // size u32 @48 (layout real: 13 u32)
     if (size < 256UL * 256 * 4)
         fail(5, -103);
-    if (rc[14] != 1024)
-        fail(5, -104); // stride @56
+    if (rc[13] != 1024)
+        fail(5, -104); // stride u32 @52
 
-    // 6. MAP + mmap + escreve o padrao
-    map[0] = handle;
-    map[1] = 0;
+    // 6. MAP + mmap + escreve o padrao. Layout REAL do
+    // drm_virtgpu_map: u64 offset @0 (saida), u32 handle @8, u32 pad
+    // @12 — handle e a metade baixa de map[1], offset e map[0].
+    map[0] = 0;
+    map[1] = handle;
     r = sys3(16, fd, (long)DRM_IOCTL_VIRTGPU_MAP, (long)map);
     if (r < 0)
         fail(6, r);
-    if (map[1] == 0)
+    if (map[0] == 0)
         fail(6, -105);
-    r = sys6(9, 0, (long)size, 3, 1, fd, map[1]); // mmap SHARED
+    r = sys6(9, 0, (long)size, 3, 1, fd, map[0]); // mmap SHARED
     if (r <= 0)
         fail(6, r);
     ptr = (unsigned char *)r;
@@ -211,12 +222,12 @@ __attribute__((used)) void _start(void) {
     if (r < 0)
         fail(7, r);
 
-    // 8. EXECBUFFER com um CLEAR virgl. Layout: flags u32 @0, size u32
+    // 8. EXECBUFFER com um NOP virgl (check de submit). Layout: flags u32 @0, size u32
     // @4, command u64 @8, bo_handles u64 @16, num u32 @24, fence_fd
     // s32 @28.
     bo_handle_arr[0] = handle;
-    eb[0] = ((long)(VIRGL_CLEAR_LEN * 4) << 32); // flags=0, size=32
-    eb[1] = (long)virgl_clear; // command @8
+    eb[0] = ((long)(VIRGL_NOP_LEN * 4) << 32); // flags=0, size=4
+    eb[1] = (long)virgl_nop; // command @8
     eb[2] = (long)bo_handle_arr; // bo_handles @16
     eb[3] = 1 | (0xFFFFFFFFL << 32); // num=1, fence_fd=-1
     r = sys3(16, fd, (long)DRM_IOCTL_VIRTGPU_EXECBUFFER, (long)eb);

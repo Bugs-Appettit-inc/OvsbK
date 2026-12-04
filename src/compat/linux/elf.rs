@@ -333,8 +333,33 @@ pub fn load(path: &str) -> Option<Loaded> {
     };
     // AT_PHDR/AT_PHNUM: o musl (PIE/static-pie e ld-musl) precisa deles
     // para se relocar; sem eles o programa trava antes da 1a syscall.
-    // phdr = base + e_phoff (offset 32), phnum = e_phnum (offset 56).
-    let phdr = base + rd64(bytes, 32);
+    // phdr = base_de_carga + e_phoff (offset 32), phnum = e_phnum
+    // (offset 56). A base de carga NAO e 0 p/ ET_EXEC: e o p_vaddr do
+    // primeiro PT_LOAD (0x02800000, 0x30000000...). Antes o ET_EXEC
+    // usava base=0 e o AT_PHDR saia 0x40 — o musl lia lixo no
+    // dl_iterate_phdr (dladdr falhava, build_id NULL, o Mesa travava
+    // no virgl_disk_cache_create com note NULL). P/ ET_DYN a base e
+    // o slot alocado (como antes).
+    let phdr_base = if ty == ET_DYN {
+        base
+    } else {
+        let phoff = rd64(bytes, 32) as usize;
+        let phentsize = rd16(bytes, 54) as usize;
+        let phnum0 = rd16(bytes, 56) as usize;
+        let mut fb = 0u64;
+        for i in 0..phnum0 {
+            let ph = phoff + i * phentsize;
+            if ph + 56 > bytes.len() {
+                break;
+            }
+            if rd32(bytes, ph) == PT_LOAD {
+                fb = rd64(bytes, ph + 16);
+                break;
+            }
+        }
+        fb
+    };
+    let phdr = phdr_base + rd64(bytes, 32);
     let phnum = rd16(bytes, 56) as u64;
     Some(Loaded {
         entry,

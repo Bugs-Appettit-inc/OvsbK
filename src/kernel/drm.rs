@@ -83,6 +83,10 @@ struct DrmFile {
     used: bool,
     ctx_id: u32, // 0 = contexto ainda nao criado
     next_handle: u32,
+    /// true = aberto via /dev/dri/renderD128 (no de render); false =
+    /// /dev/dri/card0 (no primario). O fstat devolve o rdev certo
+    /// (226:128 vs 226:0); os ioctls sao os mesmos.
+    render: bool,
 }
 
 /// Um GEM buffer object (recurso 3D). O backing vive na arena
@@ -103,6 +107,7 @@ static mut FILES: [DrmFile; MAX_FILES] = [DrmFile {
     used: false,
     ctx_id: 0,
     next_handle: 1,
+    render: false,
 }; MAX_FILES];
 static mut BOS: [GemBo; MAX_BOS] = [GemBo {
     used: false,
@@ -123,8 +128,15 @@ static mut NEXT_RES_ID: u32 = FIRST_RES_ID;
 static mut EXEC_BUF: [u8; MAX_CMD_STREAM] = [0; MAX_CMD_STREAM];
 static mut EXEC_HANDLES: [u32; MAX_BO_HANDLES] = [0; MAX_BO_HANDLES];
 
+/// Erro de syscall: recebe o errno JA NEGATIVO (ex.: -22) e devolve
+/// o u64 correspondente (0xFFFF...FFEA), como os helpers de
+/// syscalls.rs/syscall.rs. O helper anterior fazia `(-e)` — todos os
+/// call sites passam o valor negativo, entao todo erro do DRM voltava
+/// POSITIVO (+22, +14...): o musl ioctl() devolvia o valor cru, o
+/// libdrm nao via -1 e o winsys nao fazia o fallback do GET_CAPS
+/// (capset 2 -> 22 em vez de -EINVAL -> sem capset 1 -> caps zeradas).
 fn errno(e: i32) -> u64 {
-    (-e) as i64 as u64
+    e as i64 as u64
 }
 
 // --- leitura/escrita de memoria do usuario (validada) ---
@@ -149,12 +161,27 @@ fn w64(addr: usize, off: usize, v: u64) {
 /// EXECBUFFER (se o host nao oferece virgl, o open ainda funciona
 /// e os ioctls 3D devolvem -ENODEV; o GETPARAM reporta 0).
 pub fn file_open() -> Option<usize> {
+    file_open_node(false)
+}
+
+/// Abre /dev/dri/renderD128 (no de render, minor 128).
+pub fn file_open_render() -> Option<usize> {
+    file_open_node(true)
+}
+
+/// true se o arquivo DRM foi aberto via renderD128.
+pub fn file_is_render(slot: usize) -> bool {
+    unsafe { slot < MAX_FILES && FILES[slot].used && FILES[slot].render }
+}
+
+fn file_open_node(render: bool) -> Option<usize> {
     unsafe {
         for (i, f) in FILES.iter_mut().enumerate() {
             if !f.used {
                 f.used = true;
                 f.ctx_id = 0;
                 f.next_handle = 1;
+                f.render = render;
                 return Some(i);
             }
         }
@@ -182,6 +209,7 @@ pub fn file_close(slot: usize) {
         }
         FILES[slot].used = false;
         FILES[slot].ctx_id = 0;
+        FILES[slot].render = false;
     }
 }
 
@@ -286,8 +314,21 @@ fn ioctl_version(arg: usize) -> u64 {
     let desc_len = r32(arg, 48) as usize;
     let desc_ptr = r64(arg, 56) as usize;
     w32(arg, 0, 0); // version_major
-    w32(arg, 4, 1); // version_minor
+    // version_minor = 0 (nao 1): o Mesa usa minor >= 1 para pedir
+    // fence_fd no EXECBUFFER (VIRGL_DRM_VERSION_FENCE_FD = (0,1)) e o
+    // ORRA nao tem sync_file/eventfd para entregar um fence fd. Com
+    // minor 0 o virgl usa o caminho legado (fence = recurso de 8 bytes
+    // + DRM_IOCTL_VIRTGPU_WAIT), que o modelo sincrono ja cobre.
+    w32(arg, 4, 0); // version_minor
     w32(arg, 8, 0); // version_patchlevel
+    // O libdrm faz o ioctl DUAS vezes: na primeira, name_len/date_len/
+    // desc_len veem zerados (ou lixo) e o kernel deve DEVOLVER os
+    // comprimentos necessarios — sem isso o drmGetVersion aloca um
+    // buffer de tamanho errado e o nome volta lixo ("S" com lixo).
+    // name_len = 10 ("virtio_gpu"); date/desc vazios.
+    w64(arg, 16, name.len() as u64); // name_len
+    w64(arg, 32, 0); // date_len
+    w64(arg, 48, 0); // desc_len
     if name_ptr != 0 && name_len > 0 && syscall::user_range_ok(name_ptr, name_len) {
         let n = core::cmp::min(name_len, name.len());
         unsafe {
@@ -336,6 +377,15 @@ fn ioctl_getparam(arg: usize) -> u64 {
         return errno(-14);
     }
     let param = r64(arg, 0);
+    // ATENCAO: o campo `value` do drm_virtgpu_getparam NAO e o valor
+    // — e um PONTEIRO p/ onde o kernel escreve o valor (o driver real
+    // faz copy_to_user(u64_to_user_ptr(param->value), &value,
+    // sizeof(int))). O winsys do Mesa passa &value e le a variavel
+    // local depois do ioctl; escrever o valor no struct (offset 8)
+    // deixa a variavel em 0 e o winsys conclui "sem 3D" (bug que
+    // travou o egl-test: params todos 0). Escreve 4 bytes, como o
+    // kernel (sizeof(int)); o chamador zera o u64 antes.
+    let out_ptr = r64(arg, 8) as usize;
     let value: u64 = match param {
         param::P_3D_FEATURES => {
             if virtio_gpu::virgl_offered() {
@@ -359,7 +409,10 @@ fn ioctl_getparam(arg: usize) -> u64 {
         param::EXPLICIT_DEBUG_NAME => 0,
         _ => return errno(-22),
     };
-    w64(arg, 8, value);
+    if out_ptr == 0 || !syscall::user_range_ok(out_ptr, 4) {
+        return errno(-14);
+    }
+    w32(out_ptr, 0, value as u32);
     0
 }
 
@@ -387,8 +440,9 @@ fn ioctl_get_caps(arg: usize) -> u64 {
 }
 
 fn ioctl_resource_create(slot: usize, arg: usize) -> u64 {
-    // struct drm_virtgpu_resource_create (64 bytes).
-    if arg == 0 || !syscall::user_range_ok(arg, 64) {
+    // struct drm_virtgpu_resource_create (56 bytes: 13 u32 + size u32
+    // em 48 + stride u32 em 52).
+    if arg == 0 || !syscall::user_range_ok(arg, 56) {
         return errno(-14);
     }
     let target = r32(arg, 0);
@@ -457,10 +511,13 @@ fn ioctl_resource_create(slot: usize, arg: usize) -> u64 {
                     attached: false,
                 };
                 // bo_handle (in/out), res_handle, size, stride.
+                // Layout REAL do struct (virtgpu_drm.h): 13 u32; size e
+                // u32 em 48 e stride u32 em 52 (o codigo antigo escrevia
+                // size como u64 em 48 e stride em 56 — fora do struct).
                 w32(arg, 40, handle);
                 w32(arg, 44, res_id);
-                w64(arg, 48, size as u64);
-                w32(arg, 56, width * 4);
+                w32(arg, 48, size as u32);
+                w32(arg, 52, width * 4);
                 let _ = ctx;
                 return 0;
             }
@@ -471,8 +528,11 @@ fn ioctl_resource_create(slot: usize, arg: usize) -> u64 {
 }
 
 fn ioctl_resource_info(slot: usize, arg: usize) -> u64 {
-    // struct drm_virtgpu_resource_info (24 bytes).
-    if arg == 0 || !syscall::user_range_ok(arg, 24) {
+    // struct drm_virtgpu_resource_info (16 bytes): bo_handle @0,
+    // res_handle @4, size u32 @8, stride u32 @12. (O codigo antigo
+    // lia/escrevia como se size fosse u64 em 8 e escrevia em 16 — fora
+    // do struct de 16 bytes.)
+    if arg == 0 || !syscall::user_range_ok(arg, 16) {
         return errno(-14);
     }
     let handle = r32(arg, 0);
@@ -482,23 +542,27 @@ fn ioctl_resource_info(slot: usize, arg: usize) -> u64 {
     };
     unsafe {
         w32(arg, 4, BOS[i].res_id);
-        w64(arg, 8, BOS[i].size as u64);
-        w32(arg, 16, 0); // blob_mem
+        w32(arg, 8, BOS[i].size as u32);
+        w32(arg, 12, BOS[i].stride);
     }
     0
 }
 
 fn ioctl_map(slot: usize, arg: usize) -> u64 {
-    // struct drm_virtgpu_map (16 bytes): handle in, offset out.
+    // struct drm_virtgpu_map (16 bytes) REAL (virtgpu_drm.h):
+    // u64 offset @0 (saida), u32 handle @8 (entrada), u32 pad @12.
+    // O codigo antigo lia handle em 0 e escrevia offset em 8 — o
+    // inverso; o Mesa passava handle=1 e o kernel lia 0 (os 32 bits
+    // baixos do offset zerado) e devolvia -ENOENT.
     if arg == 0 || !syscall::user_range_ok(arg, 16) {
         return errno(-14);
     }
-    let handle = r32(arg, 0);
+    let handle = r32(arg, 8);
     if find_bo(slot, handle).is_none() {
         return errno(-2);
     }
     let off: u64 = (((slot as u64) + 1) << 32) | ((handle as u64) << 12);
-    w64(arg, 8, off);
+    w64(arg, 0, off);
     0
 }
 
@@ -589,7 +653,7 @@ fn ioctl_transfer(slot: usize, arg: usize, to_host: bool) -> u64 {
     let bh = r32(arg, 20);
     let bd = r32(arg, 24);
     let level = r32(arg, 28);
-    let offset = r64(arg, 32);
+    let offset = r32(arg, 32) as u64; // u32 no struct real (36/48 bytes)
     let (stride, layer_stride) = if syscall::user_range_ok(arg, 48) {
         (r32(arg, 40), r32(arg, 44))
     } else {

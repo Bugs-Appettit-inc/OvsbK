@@ -155,7 +155,8 @@ static void draw_char(int x, int y, char ch, uint32_t fg, uint32_t bg) {
     const unsigned char *g = app_font8x8[u - 32];
     for (int r = 0; r < 8; r++) {
         for (int bit = 0; bit < 8; bit++) {
-            put_pixel(x + bit, y + r, (g[r] & (0x80 >> bit)) ? fg : bg);
+            // Fonte LSB-first: bit 0 = coluna da esquerda (0x80>>bit espelhava).
+            put_pixel(x + bit, y + r, (g[r] & (1u << bit)) ? fg : bg);
         }
     }
 }

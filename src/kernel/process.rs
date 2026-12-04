@@ -61,6 +61,11 @@ pub const FD_STD: usize = 14;
 /// ioctls: DRM_IOCTL_VIRTGPU_* + VERSION/GET_CAP/GEM_CLOSE.
 pub const FD_DRI: usize = 15;
 
+/// Arquivo do /sys minimo (Fase 7, libdrm): `sock` = indice em
+/// syscalls::SYS_FILES (uevent/vendor/device/... do virtio-gpu).
+/// Somente leitura; o conteudo vem de uma tabela estatica.
+pub const FD_SYS: usize = 16;
+
 /// Uma entrada da tabela de FDs (8 bytes).
 /// `kind` = tipo (FD_FB0, FD_SOCKET, ...); `sock` = indice do objeto
 /// (endpoint de socket, pool de memfd, arquivo do initramfs);

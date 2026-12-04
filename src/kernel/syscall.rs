@@ -360,6 +360,25 @@ pub(crate) fn do_read(fd: usize, buf_addr: usize, count: usize) -> usize {
                 }
                 return n;
             }
+            k if k == process::FD_SYS => {
+                // /sys minimo (Fase 7): conteudo estatico da tabela.
+                let data = crate::compat::linux::syscalls::sys_content(entry.sock as u8);
+                let off = entry.off as usize;
+                if off >= data.len() {
+                    return 0;
+                }
+                let n = core::cmp::min(max, data.len() - off);
+                unsafe {
+                    core::ptr::copy_nonoverlapping(data.as_ptr().add(off), buf, n);
+                }
+                unsafe {
+                    let pcb = process::current_pcb_pub();
+                    if !pcb.is_null() {
+                        (*pcb).fds[fd].off = (off + n) as u32;
+                    }
+                }
+                return n;
+            }
             k if k == process::FD_INPUT_EVENT1 => {
                 // /dev/input/mice: bytes crus do mouse (nao bloqueia).
                 let mut i = 0;
@@ -1187,6 +1206,9 @@ pub(crate) fn do_lseek(fd: usize, offset: usize, whence: usize) -> usize {
             }
             crate::initramfs::FILES[idx].data.len()
         }
+        k if k == process::FD_SYS => {
+            crate::compat::linux::syscalls::sys_content(entry.sock as u8).len()
+        }
         k if k == process::FD_MEMPOOL => {
             match crate::anon::memfd_info(entry.sock as usize) {
                 Some((_, sz)) => sz,
@@ -1230,6 +1252,11 @@ pub(crate) fn fd_stat(fd: usize) -> Option<(usize, u32, bool)> {
             let f = &crate::initramfs::FILES[idx];
             let mode = if f.path.ends_with(".elf") { 0o100755 } else { 0o100644 };
             Some((f.data.len(), mode, false))
+        }
+        k if k == process::FD_SYS => {
+            // /sys minimo (Fase 7): arquivo regular somente-leitura.
+            let data = crate::compat::linux::syscalls::sys_content(entry.sock as u8);
+            Some((data.len(), 0o100444, false))
         }
         k if k == process::FD_FB0 => Some((0, 0o020600, false)),
         k if k == process::FD_SOCKET => Some((0, 0o140777, false)),
@@ -1500,9 +1527,10 @@ pub extern "C" fn isr_default(frame: *mut Frame) {
     // cadeia de RBP (ate 6 frames: [rbp]=rbp anterior, [rbp+8]=ret).
     // Tudo com user_range_ok p/ nao faultar o kernel lendo lixo.
     unsafe {
-        // RSP real do frame: base+19 ([RIP,CS,RFLAGS,RSP,SS] a partir
-        // de base+16; o codigo antigo lia base+20, que e o SS).
-        let ursp = *base.add(19);
+        // RSP real do frame: com error code o layout a partir de base+16
+        // e [ERR,RIP,CS,RFLAGS,RSP,SS] — o RSP esta em base+20 (o codigo
+        // antigo lia base+19, que e o RFLAGS=0x202, e o dump saia vazio).
+        let ursp = *base.add(20);
         let rbp = (*frame).rbp;
         serial_write_str("STACK rsp=0x");
         crate::serial_write_hex(ursp);

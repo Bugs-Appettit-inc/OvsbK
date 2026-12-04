@@ -1614,6 +1614,9 @@ pub fn init(initial_x: i32, initial_y: i32) -> i32 {
     serial_write_str(" func=");
     serial_write_num(func as usize);
     serial_write_str("\n");
+    // /sys minimo (Fase 7, libdrm): o uevent do device PCI precisa do
+    // slot real; sem isso o drmGetDevices2 nao encontra a GPU.
+    crate::compat::linux::syscalls::sysfs_set_gpu_slot(bus, dev, func);
     // Habilita MMIO + bus master + I/O no command register.
     let cmd = pci::read32(bus, dev, func, 4) | 7;
     pci::write32(bus, dev, func, 4, cmd);

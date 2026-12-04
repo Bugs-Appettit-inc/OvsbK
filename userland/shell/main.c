@@ -189,7 +189,9 @@ static void draw_char(int x, int y, char ch, uint32_t fg, uint32_t bg) {
     const unsigned char *g = app_font8x8[u - 32];
     for (int r = 0; r < 8; r++)
         for (int bit = 0; bit < 8; bit++)
-            put_pixel(x + bit, y + r, (g[r] & (0x80 >> bit)) ? fg : bg);
+            // Fonte LSB-first (extraida do OvsbMk): bit 0 = coluna da
+            // esquerda. Com (0x80 >> bit) os glifos saiam espelhados.
+            put_pixel(x + bit, y + r, (g[r] & (1u << bit)) ? fg : bg);
 }
 
 static void fb_print(const char *s) {
@@ -217,7 +219,7 @@ static void fb_clear(void) {
 
 static void run_command(char *line) {
     if (streq(line, "help")) {
-        print("commands: help, version, fbtest, mouse, hello, linux, x11, xfbdev, openbox, gb, drmtest, fork, busybox, exit\n");
+        print("commands: help, version, fbtest, mouse, hello, linux, x11, xfbdev, openbox, gb, drmtest, egltest, fork, busybox, exit\n");
         print("  gb [rom] — emulador Game Boy (padrao: /roms/dmg-acid2.gb)\n");
         print("  busybox [applet args...] — roda o BusyBox (ex.: busybox sh, busybox ls /bin)\n");
         fb_print("commands: help, version, fbtest, mouse, hello, linux, x11, fork, busybox, exit\n");
@@ -251,6 +253,17 @@ static void run_command(char *line) {
         char *argv[] = { "/bin/drm-test", NULL };
         long r = sys_execve("/bin/drm-test", argv);
         print("execve /bin/drm-test falhou\n");
+        (void)r;
+    } else if (streq(line, "egltest")) {
+        // Fase 7: cliente EGL/GLES2 (Mesa virgl estatico).
+        char *argv[] = { "/bin/egl-test", NULL };
+        long r = sys_execve("/bin/egl-test", argv);
+        print("execve /bin/egl-test falhou\n");
+    } else if (streq(line, "phdrtest")) {
+        // Fase 7: diagnostico do dladdr/dl_iterate_phdr.
+        char *argv[] = { "/bin/phdr-test", NULL };
+        long r = sys_execve("/bin/phdr-test", argv);
+        print("execve /bin/phdr-test falhou\n");
         (void)r;
     } else if (streq(line, "x11")) {
         char *argv[] = { "/bin/x11", NULL };
