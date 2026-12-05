@@ -8,6 +8,13 @@
 #    FvwmIdent) e os `Module ...` do StartFunction: modulos nao compilados
 #    (so o binario principal do fvwm; `make` falhava nos modulos por ordem
 #    de link do Xrender). Sem painel lateral por enquanto.
+#    ATUALIZACAO 2026-12-04: modulos compilados (FvwmIconMan, FvwmButtons e
+#    FvwmPager, musl estaticos ET_EXEC, bases 0x33000000/0x34000000/
+#    0x35000000) — a secao 7 voltou com barra de tarefas (FvwmIconMan
+#    embaixo) + pager (FvwmPager, canto superior direito). FvwmButtons
+#    compilado mas sem painel por enquanto. DesktopSize 1x1 + EdgeScroll 0
+#    (o ponteiro na borda rolava o viewport p/ outra pagina e a janela
+#    sumia — o mouse ia p/ (0,0) com a aceleracao 2x do X).
 #  - InitBackground/fvwm-root: sem o binario no ORRA (fundo = stipple do X).
 #  - PipeRead fvwm-menu-desktop / menu XDG: gerador inexistente no ORRA.
 #  - Quit via FvwmScript -> Quit builtin; terminal xterm -> st.
@@ -92,6 +99,8 @@ InfoStoreAdd runcmdopt "-nb '#2b4e5e'"
 # actions that are run after a restart.
 DestroyFunc StartFunction
 AddToFunc   StartFunction
++ I Module FvwmIconMan
++ I Module FvwmPager
 
 # Mouse Bindings Functions
 DestroyFunc RaiseMoveX
@@ -190,21 +199,19 @@ AddToFunc   ChangeDesk
 #   +---+---+
 #
 DesktopName 0 Main
-DesktopName 1 Desk1
-DesktopName 2 Desk2
-DesktopName 3 Desk3
-DesktopSize 2x2
+DesktopSize 1x1
 
-# EdgeScroll will move the view port between the Pages when the mouse
-# moves to the edge of the screen. This set the amount of distance to
-# scroll at 100% (full page) and the EdgeResistance which is a timer
-# for how long the mouse as at the edge before it scrolls.
-#
-# Set EdgeScroll 0 0 and/or EdgeResistance -1 to disable.
-EdgeScroll 100 100
-EdgeResistance 450
+# EdgeScroll 0 0: pagina unica (DesktopSize 1x1) — o ponteiro na borda
+# NAO rola o viewport (antes, com 2x2, o mouse na borda rolava a pagina
+# e a janela sumia da tela). EdgeResistance -1 desliga o timer.
+EdgeScroll 0 0
+EdgeResistance -1
 EdgeThickness 1
 Style * EdgeMoveDelay 350, EdgeMoveResistance 350
+
+# EwmhBaseStruts [left] [right] [top] [bottom]: reserva 30 px embaixo
+# p/ a barra de tarefas (FvwmIconMan) — janelas maximizadas nao a cobrem.
+EwmhBaseStruts 0 0 0 30
 
 # EwmhBaseStruts [screen name] [left] [right] [top] [bottom]
 # Reserves space along the edge(s) of the Screen that will not
@@ -574,3 +581,50 @@ ButtonStyle 6 - MwmDecorMin
 # without needing a full copy of the default-config. This will also allow
 # default-config changes to get used after upgrades (if applicable).
 Test (f $[FVWM_USERDIR]/local.config) Read $[FVWM_USERDIR]/local.config
+
+##############
+# 7: Modules #
+##############
+#
+# Barra de tarefas + pager (ORRA, 2026-12-04). Modulos compilados
+# estaticos p/ o ORRA (musl, ET_EXEC; bases: FvwmIconMan 0x33000000,
+# FvwmButtons 0x34000000, FvwmPager 0x35000000) e embutidos no
+# initramfs em /usr/libexec/fvwm/2.6.9/ (ModulePath padrao do build).
+# FvwmButtons esta compilado mas sem painel por enquanto.
+
+# Janelas dos modulos: sem titulo/borda, grudadas (Sticky), fora da
+# lista de janelas (WindowListSkip) — sao parte do desktop, nao janelas.
+Style "FvwmIconMan" NoTitle, Sticky, WindowListSkip, BorderWidth 0, HandleWidth 0
+Style "FvwmPager"   NoTitle, Sticky, WindowListSkip, BorderWidth 0, HandleWidth 0
+
+# FvwmIconMan: barra de tarefas embaixo (um botao por janela; o st
+# aparece como "st-256color: Untitled"). Clique = IconManClick.
+# ManagerGeometry 6x1+0-0 = 6 colunas x 1 linha, TAMANHO FIXO, no
+# canto inferior esquerdo (+0-0: x da esquerda, y de baixo). Com
+# ButtonGeometry 213x30 a barra tem 6*213=1278 px de largura e 30
+# de altura; com 1 janela o botao estica a largura toda, e com
+# mais janelas os botoes se estreitam p/ caber. (Antes: 0x1-0-0
+# deixava a barra com 200 px no canto inferior direito — o "-0"
+# do X ancora na direita, nao na esquerda.)
+# O "*FvwmIconMan: Geometry" NAO existe no 2.6.9 (o modulo avisa
+# "Geometry option no longer supported") — posicao/tamanho vem so
+# do ManagerGeometry + ButtonGeometry.
+# Font "fixed" (bitmap do servidor, sem Xft/fontconfig): com
+# "xft:DejaVu Sans:size=10" o IconMan crashava o st (EXC vec=14,
+# ret com fragmento de nome de fonte) — ver PROGRESS.md 2026-12-05.
+*FvwmIconMan: NumManagers 1
+*FvwmIconMan: Resolution global
+*FvwmIconMan: ManagerGeometry 6x1+0-0
+*FvwmIconMan: Font fixed
+*FvwmIconMan: PlainColorset 0
+*FvwmIconMan: FocusColorset 2
+*FvwmIconMan: DrawIcons false
+*FvwmIconMan: UseWinList true
+*FvwmIconMan: ShowOnlyFocused false
+*FvwmIconMan: ButtonGeometry 213x30
+*FvwmIconMan: Action Mouse 1 N sendcommand "IconManClick"
+
+# FvwmPager: visao do desktop no canto superior direito (160x100).
+*FvwmPager: Geometry 160x100-0+0
+*FvwmPager: DeskTopScale 8
+*FvwmPager: Label 0 Main

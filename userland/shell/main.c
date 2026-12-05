@@ -284,6 +284,12 @@ static void run_command(char *line) {
         long r = sys_execve("/bin/ptytest", argv);
         print("execve /bin/ptytest falhou\n");
         (void)r;
+    } else if (streq(line, "ptyio")) {
+        // Teste do caminho de dados do pty (master->slave->cat->master).
+        char *argv[] = { "/bin/ptyio", NULL };
+        long r = sys_execve("/bin/ptyio", argv);
+        print("execve /bin/ptyio falhou\n");
+        (void)r;
     } else if (streq(line, "x11")) {
         char *argv[] = { "/bin/x11", NULL };
         long r = sys_execve("/bin/x11", argv);
@@ -308,7 +314,7 @@ static void run_command(char *line) {
         // memoria compartilhada (sem CR3 por processo). -kb NAO e
         // opcao valida do Xfbdev (Fatal: Unrecognized option).
         // DEBUG: utils.c com fprintf [POPEN]/[PCLOSE] p/ ver o pidlist.
-        char *argv[] = { "/bin/Xfbdev", "-retro", "-xkbdir", "/usr/share/X11/xkb", "-fp", "/usr/share/fonts/X11/misc", NULL };
+        char *argv[] = { "/bin/Xfbdev", "-retro", "-xkbdir", "/usr/share/X11/xkb", "-fp", "/usr/share/fonts/X11/misc", "-mouse", "evdev,,device=/dev/input/event1", "-keybd", "evdev,,device=/dev/input/event0", NULL };
         long r = sys_execve("/bin/Xfbdev", argv);
         print("execve /bin/Xfbdev falhou\n");
         (void)r;
@@ -348,13 +354,14 @@ static void run_command(char *line) {
         // continua no initramfs (/bin/openbox, comando `xob`).
         // Enderecos no espaco compartilhado (sem CR3): shell
         // 0x3000000, Xfbdev ET_EXEC 0x400000, fvwm 0x32000000, st
-        // 0x20000000. Sem colisao.
+        // 0x20000000, xwallpaper 0x31A00000, FvwmIconMan 0x33000000,
+        // FvwmPager 0x35000000. Sem colisao.
         print("iniciando desktop (X + fvwm + st)...\n");
         long spid = sys_fork();
         if (spid == 0) {
             long pid = sys_fork();
             if (pid == 0) {
-                char *argv[] = { "/bin/Xfbdev", "-retro", "-xkbdir", "/usr/share/X11/xkb", "-fp", "/usr/share/fonts/X11/misc", NULL };
+                char *argv[] = { "/bin/Xfbdev", "-retro", "-xkbdir", "/usr/share/X11/xkb", "-fp", "/usr/share/fonts/X11/misc", "-mouse", "evdev,,device=/dev/input/event1", "-keybd", "evdev,,device=/dev/input/event0", NULL };
                 sys_execve("/bin/Xfbdev", argv);
                 sys_exit(1);
             }
@@ -366,10 +373,44 @@ static void run_command(char *line) {
                 sys_exit(1);
             }
             sleep_yield(2000);
+            // Wallpaper: cliente X que instala o /wallpaper.png como
+            // fundo da raiz (XSetWindowBackgroundPixmap). Sai sozinho
+            // depois de instalar; o pixmap sobrevive no servidor.
+            pid = sys_fork();
+            if (pid == 0) {
+                char *argv[] = { "/bin/xwallpaper", "/wallpaper.png", "fill", NULL };
+                sys_execve_env("/bin/xwallpaper", argv, x_envp);
+                sys_exit(1);
+            }
+            sleep_yield(1000);
             pid = sys_fork();
             if (pid == 0) {
                 char *argv[] = { "/bin/st", NULL };
                 sys_execve_env("/bin/st", argv, x_envp);
+                sys_exit(1);
+            }
+            // Foco inicial: poe o ponteiro no centro da janela do st
+            // e da o foco de teclado a ela (SloppyFocus: sem isso o
+            // ponteiro nasce no centro da tela, fora da janela, e o
+            // teclado vai p/ a raiz). O xfocus sai sozinho.
+            sleep_yield(1500);
+            pid = sys_fork();
+            if (pid == 0) {
+                char *argv[] = { "/bin/xfocus", NULL };
+                sys_execve_env("/bin/xfocus", argv, x_envp);
+                sys_exit(1);
+            }
+            // TEMP-DBG (pty): xevtest listen na janela com foco, p/
+            // saber se o X entrega as teclas ao st. Espera 8 s p/ o
+            // xfocus terminar (ele e lento: round-trips no X) — se o
+            // xevtest ler o foco antes, ele ouve a janela errada
+            // (0x20001a, a do fvwm) e nao ve tecla nenhuma. Remover
+            // depois.
+            sleep_yield(8000);
+            pid = sys_fork();
+            if (pid == 0) {
+                char *argv[] = { "/bin/xevtest", "listen", "45", NULL };
+                sys_execve_env("/bin/xevtest", argv, x_envp);
                 sys_exit(1);
             }
             sys_exit(0); // sessao sai; X/fvwm/st ficam orfaos
@@ -377,6 +418,38 @@ static void run_command(char *line) {
         int status = 0;
         sys_waitpid(spid, &status);
         print("desktop iniciado (X + fvwm + st, orfaos)\n");
+    } else if (streq(line, "xkey")) {
+        // Diagnostico: X + xkeypty (cliente X minimo) + xfocus, sem st e
+        // sem fvwm. Isola se um cliente X normal consegue transformar
+        // KeyPress em escrita no master do pty.
+        print("iniciando X + xkeypty...\n");
+        long spid = sys_fork();
+        if (spid == 0) {
+            long pid = sys_fork();
+            if (pid == 0) {
+                char *argv[] = { "/bin/Xfbdev", "-retro", "-xkbdir", "/usr/share/X11/xkb", "-fp", "/usr/share/fonts/X11/misc", "-mouse", "evdev,,device=/dev/input/event1", "-keybd", "evdev,,device=/dev/input/event0", NULL };
+                sys_execve("/bin/Xfbdev", argv);
+                sys_exit(1);
+            }
+            sleep_yield(5000);
+            pid = sys_fork();
+            if (pid == 0) {
+                char *argv[] = { "/bin/xkeypty", "45", NULL };
+                sys_execve_env("/bin/xkeypty", argv, x_envp);
+                sys_exit(1);
+            }
+            sleep_yield(1500);
+            pid = sys_fork();
+            if (pid == 0) {
+                char *argv[] = { "/bin/xfocus", NULL };
+                sys_execve_env("/bin/xfocus", argv, x_envp);
+                sys_exit(1);
+            }
+            sys_exit(0);
+        }
+        int status = 0;
+        sys_waitpid(spid, &status);
+        print("X + xkeypty iniciados (orfaos)\n");
     } else if (streq(line, "xst")) {
         // Isolamento p/ debug do crash do heap do Xfbdev: X + st SEM
         // o openbox (sem a thread do pango/fontconfig). Se o crash
@@ -387,7 +460,7 @@ static void run_command(char *line) {
         if (spid == 0) {
             long pid = sys_fork();
             if (pid == 0) {
-                char *argv[] = { "/bin/Xfbdev", "-retro", "-xkbdir", "/usr/share/X11/xkb", "-fp", "/usr/share/fonts/X11/misc", NULL };
+                char *argv[] = { "/bin/Xfbdev", "-retro", "-xkbdir", "/usr/share/X11/xkb", "-fp", "/usr/share/fonts/X11/misc", "-mouse", "evdev,,device=/dev/input/event1", "-keybd", "evdev,,device=/dev/input/event0", NULL };
                 sys_execve("/bin/Xfbdev", argv);
                 sys_exit(1);
             }
@@ -396,6 +469,16 @@ static void run_command(char *line) {
             if (pid == 0) {
                 char *argv[] = { "/bin/st", NULL };
                 sys_execve_env("/bin/st", argv, x_envp);
+                sys_exit(1);
+            }
+            // TEMP-DBG (xst-type): poe o ponteiro no centro da janela
+            // do st e da o foco a ela (sem WM o foco e PointerRoot).
+            // Remover depois.
+            sleep_yield(1500);
+            pid = sys_fork();
+            if (pid == 0) {
+                char *argv[] = { "/bin/xfocus", NULL };
+                sys_execve_env("/bin/xfocus", argv, x_envp);
                 sys_exit(1);
             }
             sys_exit(0);
@@ -412,7 +495,7 @@ static void run_command(char *line) {
         if (spid == 0) {
             long pid = sys_fork();
             if (pid == 0) {
-                char *argv[] = { "/bin/Xfbdev", "-retro", "-xkbdir", "/usr/share/X11/xkb", "-fp", "/usr/share/fonts/X11/misc", NULL };
+                char *argv[] = { "/bin/Xfbdev", "-retro", "-xkbdir", "/usr/share/X11/xkb", "-fp", "/usr/share/fonts/X11/misc", "-mouse", "evdev,,device=/dev/input/event1", "-keybd", "evdev,,device=/dev/input/event0", NULL };
                 sys_execve("/bin/Xfbdev", argv);
                 sys_exit(1);
             }

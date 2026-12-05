@@ -7,9 +7,11 @@
 //! data u64 @+4 (não alinhado — usar read/write_unaligned).
 //!
 //! Prontidão: mesma lógica do `do_poll` (syscall.rs) — socket
-//! (readable/has_pending), /dev/input/event0 (teclado raw),
-//! /dev/input/event1 (mouse raw), fd 0 (teclado canônico).
+//! (readable/has_pending), /dev/input/event0 (teclado evdev),
+//! /dev/input/event1 (mouse evdev), /dev/input/mice (mouse raw),
+//! fd 0 (teclado canônico).
 
+use crate::input;
 use crate::keyboard;
 use crate::mouse;
 use crate::process;
@@ -80,8 +82,11 @@ fn fd_ready(fd: usize) -> (bool, bool) {
         Some(e) if e.kind as usize == process::FD_INPUT_EVENT1 => {
             r = mouse::MOUSE.raw_available();
         }
+        Some(e) if e.kind as usize == process::FD_INPUT_EVENT2 => {
+            r = input::mouse_available();
+        }
         Some(e) if e.kind as usize == process::FD_INPUT_EVENT0 => {
-            r = keyboard::keyboard_raw_available();
+            r = input::kbd_available();
         }
         Some(e) if e.kind as usize == process::FD_NULL => {
             r = true;

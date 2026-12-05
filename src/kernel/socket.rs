@@ -19,9 +19,13 @@
 
 use spin::Mutex;
 
-const MAX_ENDPOINTS: usize = 16;
+const MAX_ENDPOINTS: usize = 64;
 const BUF_SIZE: usize = 4096;
 const MAX_PATH: usize = 64;
+/// Fila de accept por ouvinte. 16 (era 4): o desktop conecta varios
+/// clientes quase ao mesmo tempo (fvwm + modulos + st) e com 4 a
+/// 5a conexao ja era recusada (ECONNREFUSED) antes do X aceitar.
+const MAX_PENDING: usize = 16;
 
 #[derive(Clone, Copy)]
 struct Endpoint {
@@ -36,7 +40,7 @@ struct Endpoint {
     head: usize,
     tail: usize,
     /// Fila de clientes esperando accept (endpoints do servidor).
-    pending: [usize; 4],
+    pending: [usize; MAX_PENDING],
     pending_count: usize,
 }
 
@@ -52,7 +56,7 @@ impl Endpoint {
             buf: [0; BUF_SIZE],
             head: 0,
             tail: 0,
-            pending: [0; 4],
+            pending: [0; MAX_PENDING],
             pending_count: 0,
         }
     }
@@ -170,7 +174,7 @@ pub fn connect(path: &[u8]) -> Option<usize> {
     // O endpoint do cliente e quem chamou connect: ele e o `peer`
     // do servidor; o cliente completa o par em `finish_connect`.
     let pc = eps[listener].pending_count;
-    if pc >= 4 {
+    if pc >= MAX_PENDING {
         eps[server] = Endpoint::empty();
         return None;
     }
@@ -252,6 +256,31 @@ pub fn read_from(idx: usize, out: &mut [u8]) -> usize {
     for i in 0..n {
         let pos = eps[idx].tail;
         out[i] = eps[idx].buf[pos];
+        eps[idx].tail = (pos + 1) % BUF_SIZE;
+    }
+    n
+}
+
+/// Le bytes do buffer deste endpoint direto p/ um endereco (em geral
+/// o buffer do usuario, ja validado pelo chamador). Retorna os bytes
+/// lidos. Existe porque o `do_read` copiava via `tmp = [0u8; 4096]`
+/// na stack de kernel: a cadeia do `read` (stub + dispatch + do_read)
+/// ja usa ~4,2 KB da stack de 8 KB e o `tmp` estourava o fundo em
+/// 168 bytes, zerando o topo da stack vizinha (watchpoint no ptyio,
+/// 2026-12-04: memset 4096 bytes em 0x0E003F58, base da stack do pid 5).
+/// Sem o `tmp`, o caminho do `read` usa ~200 bytes de stack.
+pub fn read_from_raw(idx: usize, dst: *mut u8, max: usize) -> usize {
+    let mut eps = ENDPOINTS.lock();
+    if idx >= MAX_ENDPOINTS || !eps[idx].used {
+        return 0;
+    }
+    let avail = eps[idx].available();
+    let n = core::cmp::min(max, avail);
+    for i in 0..n {
+        let pos = eps[idx].tail;
+        unsafe {
+            *dst.add(i) = eps[idx].buf[pos];
+        }
         eps[idx].tail = (pos + 1) % BUF_SIZE;
     }
     n

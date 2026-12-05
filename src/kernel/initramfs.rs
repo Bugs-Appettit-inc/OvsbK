@@ -211,14 +211,35 @@ pub static FILES: &[InitFile] = &[
         // suspeita de corromper o heap do X no espaco compartilhado.
         // Fonte: xorg-build/src/fvwm-2.6.9/ (autotools, --disable-nls
         // --disable-sm --disable-rsvg --disable-bidi --disable-perllib
-        // --without-readline; modulos nao compilados — so o binario
-        // principal; FvwmAnimate falha no link por ordem de libs).
+        // --without-readline; modulos FvwmIconMan/FvwmButtons/FvwmPager
+        // compilados em 2026-12-04, estaticos ET_EXEC, bases
+        // 0x33000000/0x34000000/0x35000000 — ver abaixo).
         data: include_bytes!("../../userland/build/fvwm"),
     },
     InitFile {
+        path: "/usr/libexec/fvwm/2.6.9/FvwmIconMan",
+        // Modulo da barra de tarefas (musl estatico, ET_EXEC, -no-pie,
+        // stripped, base 0x33000000). Procurado no ModulePath padrao
+        // do build (/usr/libexec/fvwm/2.6.9).
+        data: include_bytes!("../../userland/build/FvwmIconMan"),
+    },
+    InitFile {
+        path: "/usr/libexec/fvwm/2.6.9/FvwmButtons",
+        // Modulo de paineis de botoes (musl estatico, ET_EXEC, -no-pie,
+        // stripped, base 0x34000000). Compilado; sem painel na config
+        // por enquanto (a barra usa o FvwmIconMan).
+        data: include_bytes!("../../userland/build/FvwmButtons"),
+    },
+    InitFile {
+        path: "/usr/libexec/fvwm/2.6.9/FvwmPager",
+        // Modulo do pager (musl estatico, ET_EXEC, -no-pie, stripped,
+        // base 0x35000000). Visao do desktop no canto superior direito.
+        data: include_bytes!("../../userland/build/FvwmPager"),
+    },
+    InitFile {
         path: "/usr/share/fvwm/config",
-        // Config minima do fvwm (so decoracao, sem modulos): barra de
-        // titulo + borda + botoes, foco por clique, janela no centro.
+        // Config do fvwm (adaptada do fvwm3, com barra de tarefas
+        // FvwmIconMan + pager FvwmPager; DesktopSize 1x1, EdgeScroll 0).
         // Fonte: userland/fvwm-config.txt.
         data: include_bytes!("../../userland/fvwm-config.txt"),
     },
@@ -302,6 +323,36 @@ pub static FILES: &[InitFile] = &[
         path: "/bin/wallpaper",
         // Wallpaper PNG (stb_image, musl estatico, ET_EXEC).
         data: include_bytes!("../../userland/build/wallpaper"),
+    },
+    InitFile {
+        path: "/bin/xwallpaper",
+        // Wallpaper PNG como fundo da raiz do X (cliente X, libX11).
+        data: include_bytes!("../../userland/build/xwallpaper"),
+    },
+    InitFile {
+        path: "/bin/xfocus",
+        // Foco inicial do desktop (warp do ponteiro + XSetInputFocus).
+        data: include_bytes!("../../userland/build/xfocus"),
+    },
+    InitFile {
+        path: "/bin/xevtest",
+        // Diagnostico do teclado X (grab + imprime keycodes). Teste.
+        data: include_bytes!("../../userland/build/xevtest"),
+    },
+    InitFile {
+        path: "/bin/xkeypty",
+        // Diagnostico: cliente X minimo p/ isolar a digitacao no st.
+        data: include_bytes!("../../userland/build/xkeypty"),
+    },
+    InitFile {
+        path: "/bin/ximtest",
+        // Diagnostico do XIM (XOpenIM/XCreateIC). Teste.
+        data: include_bytes!("../../userland/build/ximtest"),
+    },
+    InitFile {
+        path: "/bin/ptyio",
+        // Teste do caminho de dados do pty (master->slave->cat).
+        data: include_bytes!("../../userland/build/ptyio"),
     },
     InitFile {
         path: "/wallpaper.png",
