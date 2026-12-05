@@ -1,32 +1,7 @@
 # Build / gerados (nao versionar)
 /target/
 /build/
-/iso/
 *.o
 *.elf
-*.iso
 *.log
-*.tar
-*.tar.gz
-*.tar.xz
-*.tar.bz2
-*.zip
-*.ppm
-
-# Saidas de build do userland: os *.elf sao gerados por `make -C
-# userland` (ja cobertos por *.elf acima). Os binarios SEM extensao
-# (Xfbdev, xkbcomp, openbox, st, busybox) sao dependencias vendored:
-# o initramfs os embute via include_bytes! e eles NAO sao rebuildados
-# pelo make — nao ignorar userland/build/ por inteiro. O mesmo vale
-# p/ userland/fonts/ (PCF do X11, embutido no initramfs).
-
-# Downloads e temporarios
-tmp-dl/
-# xorg-build: workspace de build (1,5 GB: fontes de terceiros,
-# sysroot musl, arvores de build). Os binarios resultantes ja estao
-# vendored em userland/build/. O rebuild a partir do fonte esta
-# documentado em PROGRESS.md/Reboot.md.
-xorg-build/
-
-# Arquivos de teste / debug locais
-*.bin
+*.iso

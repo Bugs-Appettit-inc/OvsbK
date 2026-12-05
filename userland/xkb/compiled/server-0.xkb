@@ -1,7 +1,0 @@
-xkb_keymap {
-	xkb_keycodes "evdev+aliases(qwerty)" { include "evdev+aliases(qwerty)" };
-	xkb_types "complete" { include "complete" };
-	xkb_compat "complete" { include "complete" };
-	xkb_symbols "pc+us+inet(evdev)" { include "pc+us+inet(evdev)" };
-	xkb_geometry "pc(pc105)" { include "pc(pc105)" };
-};
