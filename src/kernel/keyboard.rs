@@ -55,6 +55,64 @@ static mut RAW_TAIL: usize = 0;
 static mut SHIFT_PRESSED: bool = false;
 static mut CTRL_PRESSED: bool = false;
 static mut EXTENDED_PENDING: bool = false;
+/// Estado da sequencia Pause (E1 1D 45 / E1 9D C5): 0 = ocioso,
+/// 1 = viu E1, 2 = press (viu 1D), 3 = release (viu 9D).
+static mut E1_STATE: u8 = 0;
+
+/// Scancode set 1 -> keycode Linux (input-event-codes.h).
+/// Os codigos base sao identidade na maioria (KEY_A = 0x1E,
+/// KEY_ENTER = 0x1C, KEY_F1 = 0x3B...); os estendidos (0xE0 xx)
+/// vao por tabela. Retorna 0 se o scancode nao tem tecla (ex.:
+/// 0xE0 0x12, o shift falso do PrintScreen — engolido).
+pub fn scancode_to_keycode(code: u8, extended: bool) -> u16 {
+    if !extended {
+        let c = code as u16;
+        // 0x01..=0x53, 0x57 (F11) e 0x58 (F12); 0x54..0x56 e 0x59+
+        // nao tem tecla no set 1.
+        if (1..=0x53).contains(&c) || c == 0x57 || c == 0x58 {
+            return c;
+        }
+        return 0;
+    }
+    match code {
+        0x10 => 165, // KEY_PREVIOUSSONG
+        0x19 => 163, // KEY_NEXTSONG
+        0x1C => 96,  // KEY_KPENTER
+        0x1D => 97,  // KEY_RIGHTCTRL
+        0x20 => 113, // KEY_MUTE
+        0x21 => 140, // KEY_CALC
+        0x22 => 164, // KEY_PLAYPAUSE
+        0x24 => 128, // KEY_STOP
+        0x2E => 114, // KEY_VOLUMEDOWN
+        0x30 => 115, // KEY_VOLUMEUP
+        0x32 => 172, // KEY_HOMEPAGE
+        0x35 => 98,  // KEY_KPSLASH
+        0x37 => 99,  // KEY_SYSRQ
+        0x38 => 100, // KEY_RIGHTALT
+        0x47 => 102, // KEY_HOME
+        0x48 => 103, // KEY_UP
+        0x49 => 104, // KEY_PAGEUP
+        0x4B => 105, // KEY_LEFT
+        0x4D => 106, // KEY_RIGHT
+        0x4F => 107, // KEY_END
+        0x50 => 108, // KEY_DOWN
+        0x51 => 109, // KEY_PAGEDOWN
+        0x52 => 110, // KEY_INSERT
+        0x53 => 111, // KEY_DELETE
+        0x5B => 125, // KEY_LEFTMETA
+        0x5C => 126, // KEY_RIGHTMETA
+        0x5D => 127, // KEY_COMPOSE
+        0x5E => 116, // KEY_POWER
+        0x5F => 142, // KEY_SLEEP
+        0x63 => 143, // KEY_WAKEUP
+        0x65 => 217, // KEY_SEARCH
+        0x67 => 173, // KEY_REFRESH
+        0x68 => 159, // KEY_FORWARD
+        0x69 => 158, // KEY_BACK
+        0x7C => 99,  // KEY_SYSRQ (PrintScreen: E0 12 E0 7C)
+        _ => 0,
+    }
+}
 
 fn inb(port: u16) -> u8 {
     let value: u8;
@@ -121,6 +179,36 @@ unsafe fn push_raw(byte: u8) {
 
 unsafe fn process_scancode(scancode: u8) {
     push_raw(scancode);
+    // Pause (sequencia E1 1D 45 / E1 9D C5): nao e um scancode
+    // normal — o 0x1D/0x45 da sequencia nao pode virar tecla sozinho.
+    if scancode == 0xE1 {
+        E1_STATE = 1;
+        return;
+    }
+    if E1_STATE == 1 {
+        if scancode == 0x1D {
+            E1_STATE = 2;
+        } else if scancode == 0x9D {
+            E1_STATE = 3;
+        } else {
+            E1_STATE = 0;
+        }
+        return;
+    }
+    if E1_STATE == 2 {
+        if scancode == 0x45 {
+            crate::input::push_key(119, true); // KEY_PAUSE
+        }
+        E1_STATE = 0;
+        return;
+    }
+    if E1_STATE == 3 {
+        if scancode == 0xC5 {
+            crate::input::push_key(119, false);
+        }
+        E1_STATE = 0;
+        return;
+    }
     if scancode == 0xE0 {
         EXTENDED_PENDING = true;
         return;
@@ -128,9 +216,20 @@ unsafe fn process_scancode(scancode: u8) {
 
     let released = (scancode & 0x80) != 0;
     let code = (scancode & 0x7F) as usize;
-
-    if EXTENDED_PENDING {
+    let extended = EXTENDED_PENDING;
+    if extended {
         EXTENDED_PENDING = false;
+    }
+
+    // evdev: todo scancode vira EV_KEY + EV_SYN no event0 — o X
+    // precisa ate dos modificadores, que o caminho cozido engole.
+    // (Antes dos early returns abaixo, p/ nao perder nenhum.)
+    let keycode = scancode_to_keycode(code as u8, extended);
+    if keycode != 0 {
+        crate::input::push_key(keycode, !released);
+    }
+
+    if extended {
         if code == 0x1D {
             CTRL_PRESSED = !released;
         }
@@ -183,6 +282,7 @@ pub fn keyboard_init() {
         SHIFT_PRESSED = false;
         CTRL_PRESSED = false;
         EXTENDED_PENDING = false;
+        E1_STATE = 0;
     }
 
     if !controller_write(0x20) {
@@ -227,7 +327,12 @@ pub fn keyboard_poll() {
 }
 
 /// Ha caractere disponivel no buffer?
+/// Com o event0 agarrado pelo X (EVIOCGRAB), o shell nao recebe
+/// nada — o teclado e exclusivo do X, como no Linux.
 pub fn keyboard_available() -> bool {
+    if crate::input::kbd_grabbed() {
+        return false;
+    }
     unsafe { HEAD != TAIL }
 }
 
@@ -237,7 +342,11 @@ pub fn keyboard_raw_available() -> bool {
 }
 
 /// Retira um caractere do buffer (ou None se vazio).
+/// Com o event0 agarrado pelo X, nao entrega nada (ver acima).
 pub fn keyboard_pop() -> Option<u8> {
+    if crate::input::kbd_grabbed() {
+        return None;
+    }
     unsafe {
         if HEAD == TAIL {
             return None;

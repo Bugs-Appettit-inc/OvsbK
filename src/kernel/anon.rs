@@ -2,9 +2,16 @@
 //
 // O heap do kernel tem so 1 MB (linker.ld) e nao serve para buffers
 // de userland. Esta arena e uma regiao de RAM identity-mapped
-// (0x05000000, 32 MB) com um bump allocator + tabela de blocos livres
-// (64 entradas, sem coalescencia — suficiente para mmap anonimo,
+// (0x05000000, 48 MB) com um bump allocator + tabela de blocos livres
+// (256 entradas, sem coalescencia — suficiente para mmap anonimo,
 // memfd e stacks de kernel/user sao arenas separadas em process.rs).
+//
+// 48 MB (era 32 MB): o desktop precisa de ~38 MB — 7 processos x 4 MB
+// de brk (o do_brk reserva o teto inteiro de uma vez) + pixmap do
+// wallpaper (mmap de 4 MB no heap do X) + mmaps de fontes. Com 32 MB
+// o proximo cliente X apos o wallpaper morria com BadAlloc. A arena
+// vai ate 0x08000000 (o kernel comeca ai); as stacks de kernel foram
+// p/ 0x0E000000 p/ abrir espaco (ver process.rs).
 //
 // Tudo aqui e VA==PA e ja esta mapeado pelas paginas de 2 MB do
 // bootstrap (0..1 GB, RW, user). Nenhuma syscall daqui toca em
@@ -18,7 +25,7 @@
 use spin::Mutex;
 
 pub const ARENA_BASE: usize = 0x0500_0000;
-pub const ARENA_SIZE: usize = 32 * 1024 * 1024;
+pub const ARENA_SIZE: usize = 48 * 1024 * 1024;
 // 256 entradas (era 64): o scan de fontes do fontconfig/pango faz
 // dezenas de mmaps simultaneos; com 64 a tabela lotava cedo e todo
 // alloc posterior virava bump sem registro (vazamento de 1 entrada
@@ -53,12 +60,12 @@ fn align_up(v: usize, a: usize) -> usize {
 }
 
 /// Guarda de depuracao (crash xstart 2026-12-04): se um `write_bytes`
-/// de zeramento alcancar a arena de stacks de kernel (0x07000000..),
+/// de zeramento alcancar a arena de stacks de kernel (0x0E000000..),
 /// o frame de retorno da syscall de algum processo e destruido e o
 /// `iretq` pula p/ 0. Imprime o site e para — nao e para acontecer.
 fn zero_overlap_guard(site: &str, addr: usize, size: usize) {
-    const KSTACK_ARENA: usize = 0x0700_0000;
-    const KSTACK_END: usize = 0x0708_0000;
+    const KSTACK_ARENA: usize = 0x0E00_0000;
+    const KSTACK_END: usize = 0x0E08_0000;
     // Overflow no `addr + size` tambem e tratado como overlap (um
     // tamanho gigante vindo do userland zeraria a RAM inteira).
     let end = match addr.checked_add(size) {

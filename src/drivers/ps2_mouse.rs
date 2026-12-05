@@ -191,7 +191,8 @@ pub fn mouse_init() -> bool {
 /// Drena os bytes AUX ja disponiveis no controlador e alimenta o
 /// decodificador (`MOUSE.process_byte`). Chamar periodicamente em
 /// contexto de thread (nunca dentro do handler de IRQ12).
-/// Retorna o numero de bytes consumidos.
+/// Cada pacote completo vira eventos evdev no event1 (EV_REL/EV_KEY
+/// + EV_SYN — ver kernel::input). Retorna o numero de bytes consumidos.
 pub fn poll_hw() -> usize {
     if !MOUSE.get_state().present {
         return 0;
@@ -205,7 +206,9 @@ pub fn poll_hw() -> usize {
         if status & STATUS_AUX == 0 {
             break;
         }
-        MOUSE.process_byte(inb(DATA_PORT));
+        if let Some(pkt) = MOUSE.process_byte(inb(DATA_PORT)) {
+            crate::input::push_mouse_packet(pkt.dx, pkt.dy, pkt.old, pkt.new);
+        }
         n += 1;
     }
     if n > 0 {

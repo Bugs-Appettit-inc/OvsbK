@@ -219,6 +219,52 @@ pub(crate) fn do_write(fd: usize, buf_addr: usize, count: usize) -> usize {
             let data = unsafe {
                 core::slice::from_raw_parts(buf_addr as *const u8, core::cmp::min(count, 4096))
             };
+            // ONLCR (saida do pty slave): o ash escreve "\n" e o st
+            // (emulador de terminal) interpreta LF so como "desce
+            // uma linha" — sem o "\r" o cursor nao volta a coluna 0
+            // e a saida sai deslocada p/ a direita (bug 2026-12-04,
+            // print desktop-input-3). Expande "\n" -> "\r\n" em
+            // blocos de 512 bytes (buffer de 1024 na stack; 4096
+            // estouraria a stack de kernel — ver o fix do do_read).
+            // Devolve os bytes do usuario consumidos (data.len()).
+            if k == process::FD_PTY_SLAVE
+                && crate::pty::pty_onlcr(entry.sock as usize)
+            {
+                let mut exp: [u8; 1024] = [0; 1024];
+                let mut off = 0usize;
+                while off < data.len() {
+                    let chunk = core::cmp::min(512, data.len() - off);
+                    let mut elen = 0usize;
+                    let mut i = 0usize;
+                    while i < chunk {
+                        let b = data[off + i];
+                        if b == b'\n' {
+                            exp[elen] = b'\r';
+                            elen += 1;
+                        }
+                        exp[elen] = b;
+                        elen += 1;
+                        i += 1;
+                    }
+                    let mut woff = 0usize;
+                    while woff < elen {
+                        let n =
+                            crate::socket::write_to(entry.sock as usize, &exp[woff..elen]);
+                        if n > 0 {
+                            woff += n;
+                            continue;
+                        }
+                        if !crate::socket::peer_alive(entry.sock as usize) {
+                            return errno(-32); // EPIPE: peer fechou
+                        }
+                        unsafe {
+                            process::scheduler();
+                        }
+                    }
+                    off += chunk;
+                }
+                return data.len();
+            }
             // Socket/pipe: bloqueia (yield) ate haver espaco no buffer
             // do peer, como o read bloqueia ate haver dado (2026-12-04).
             // Antes retornava 0 sem espaco e o X girava em writev
@@ -393,14 +439,44 @@ pub(crate) fn do_read(fd: usize, buf_addr: usize, count: usize) -> usize {
                 }
                 return i;
             }
-            k if k == process::FD_INPUT_EVENT0 => {
-                // /dev/input/event0: scancodes crus do teclado.
+            k if k == process::FD_INPUT_EVENT2 => {
+                // /dev/input/event1 (mouse evdev): struct input_event
+                // (24 bytes) — so eventos inteiros, nunca parcial.
                 let mut i = 0;
-                while i < max {
-                    match keyboard::keyboard_pop_raw() {
-                        Some(b) => {
-                            unsafe { *buf.add(i) = b; }
-                            i += 1;
+                while i + 24 <= max {
+                    match crate::input::pop_mouse() {
+                        Some(ev) => {
+                            unsafe {
+                                core::ptr::copy_nonoverlapping(
+                                    &ev as *const crate::input::InputEvent as *const u8,
+                                    buf.add(i),
+                                    24,
+                                );
+                            }
+                            i += 24;
+                        }
+                        None => break,
+                    }
+                }
+                return i;
+            }
+            k if k == process::FD_INPUT_EVENT0 => {
+                // /dev/input/event0 (teclado evdev): struct input_event
+                // (24 bytes) — EV_KEY + EV_SYN; so eventos inteiros.
+                // Antes devolvia scancodes crus de 1 byte e o KDrive
+                // lia 24 scancodes como 1 evento (lixo) — 2026-12-04.
+                let mut i = 0;
+                while i + 24 <= max {
+                    match crate::input::pop_kbd() {
+                        Some(ev) => {
+                            unsafe {
+                                core::ptr::copy_nonoverlapping(
+                                    &ev as *const crate::input::InputEvent as *const u8,
+                                    buf.add(i),
+                                    24,
+                                );
+                            }
+                            i += 24;
                         }
                         None => break,
                     }
@@ -420,12 +496,12 @@ pub(crate) fn do_read(fd: usize, buf_addr: usize, count: usize) -> usize {
                 // proximo (st) — 2026-12-04.
                 let nonblock = entry.spare & process::FD_NONBLOCK != 0;
                 loop {
-                    let mut tmp = [0u8; 4096];
-                    let n = crate::socket::read_from(entry.sock as usize, &mut tmp[..max]);
+                    // Le direto p/ o buffer do usuario (validado na
+                    // entrada do do_read): o `tmp = [0u8; 4096]` antigo
+                    // estourava a stack de kernel de 8 KB (ver
+                    // socket::read_from_raw).
+                    let n = crate::socket::read_from_raw(entry.sock as usize, buf, max);
                     if n > 0 {
-                        unsafe {
-                            core::ptr::copy_nonoverlapping(tmp.as_ptr(), buf, n);
-                        }
                         return n;
                     }
                     if !crate::socket::peer_alive(entry.sock as usize) {
@@ -600,6 +676,12 @@ pub(crate) fn do_open(path_addr: usize) -> usize {
             None => return errno(-24),
         }
     }
+    if user_cstr_eq(path_addr, b"/dev/input/event1") {
+        match unsafe { process::fd_alloc(process::FD_INPUT_EVENT2 as u8, 0) } {
+            Some(fd) => return fd,
+            None => return errno(-24),
+        }
+    }
     if user_cstr_eq(path_addr, b"/dev/null") {
         match unsafe { process::fd_alloc(process::FD_NULL as u8, 0) } {
             Some(fd) => return fd,
@@ -722,6 +804,12 @@ pub(crate) fn do_munmap(addr: usize, _len: usize) -> usize {
 /// InitFonts; 4 MB cabem ~6 heaps na arena anonima de 32 MB junto com
 /// os mmaps (a arena e compartilhada — se anon::alloc falhar, o brk
 /// retorna ENOMEM e o musl usa mmap p/ blocos grandes).
+/// Teto do heap (brk) por processo. 4 MB: o do_brk reserva o teto
+/// INTEIRO de uma vez na arena anon, e o heap do X precisa de mais
+/// de 2 MB (com 2 MB o st morria com BadAlloc no CreatePixmap).
+/// A arena anon tem 48 MB (0x05000000-0x08000000) e 7 processos
+/// concorrentes no desktop reservam 28 MB — cabe com o pixmap do
+/// wallpaper (4 MB) + mmaps de fontes. (Ver anon.rs.)
 const BRK_MAX: usize = 4 * 1024 * 1024;
 
 pub(crate) fn do_brk(addr: usize) -> usize {
@@ -980,8 +1068,11 @@ pub(crate) fn do_poll(fds_addr: usize, nfds: usize, timeout_ms: usize) -> usize 
                 Some(e) if e.kind as usize == process::FD_INPUT_EVENT1 => {
                     crate::mouse::MOUSE.raw_available()
                 }
+                Some(e) if e.kind as usize == process::FD_INPUT_EVENT2 => {
+                    crate::input::mouse_available()
+                }
                 Some(e) if e.kind as usize == process::FD_INPUT_EVENT0 => {
-                    keyboard::keyboard_raw_available()
+                    crate::input::kbd_available()
                 }
                 _ => {
                     // fd 0 (stdin): teclado OU resposta injetada
@@ -1154,6 +1245,9 @@ pub(crate) fn execve_load(
         (*pcb).entry = loaded.entry as usize;
         (*pcb).user_stack_base = base;
         (*pcb).user_stack_size = process::USER_STACK_ARENA_SIZE;
+        // Nova stack no exec: o mapeamento fork (stack do pai -> stack
+        // do filho) nao vale mais p/ proximos execve.
+        (*pcb).fork_parent_stack_base = 0;
         (*pcb).brk_base = (loaded.brk_base + 4095) & !4095;
         (*pcb).brk_end = (*pcb).brk_base;
         // Slot ET_DYN: a imagem nova ja pegou o slot dela no load();
@@ -1357,6 +1451,7 @@ pub(crate) fn fd_stat(fd: usize) -> Option<(usize, u32, bool)> {
         k if k == process::FD_NULL => Some((0, 0o020666, false)),
         k if k == process::FD_INPUT_EVENT0 => Some((0, 0o020600, false)),
         k if k == process::FD_INPUT_EVENT1 => Some((0, 0o020600, false)),
+        k if k == process::FD_INPUT_EVENT2 => Some((0, 0o020600, false)),
         k if k == process::FD_DIR => Some((4096, 0o040755, true)),
         _ => None,
     }

@@ -152,11 +152,16 @@ enum VfsNode {
     /// /dev/tty0: terminal virtual. O Xfbdev abre p/ VT switching;
     /// ioctls VT_* sao no-op de sucesso (so ha um VT, o nosso).
     DevTty0,
-    /// /dev/input/event0: scancodes crus do teclado PS/2 (set 1).
+    /// /dev/input/event0: teclado evdev (struct input_event).
     /// Adicionado 2026-12-04 p/ o emulador Game Boy (§8): a camada
     /// Linux nao tinha esse no — so a syscall nativa (syscall.rs)
     /// abria event0. Leitura nao-bloqueante via syscall::do_read.
     DevInputEvent0,
+    /// /dev/input/event1: mouse evdev (struct input_event) — o
+    /// KDrive (evdev.c) abre p/ o ponteiro. Antes nem existia:
+    /// o mouse tentava o event1 e caia no fallback /dev/input/mice,
+    /// que nao move o cursor. Leitura via syscall::do_read.
+    DevInputEvent1,
     /// /dev/ptmx: master do pty (open cria um par pty novo).
     DevPtmx,
     /// /dev/dri/card0: DRM do virtio-gpu virgl (Fase 7).
@@ -455,6 +460,7 @@ fn resolve_path(path: &str, follow: bool) -> VfsNode {
         "/dev/dri/card0" => VfsNode::DevDri,
         "/dev/dri/renderD128" => VfsNode::DevDriRender,
         "/dev/input/event0" => VfsNode::DevInputEvent0,
+        "/dev/input/event1" => VfsNode::DevInputEvent1,
         "/proc/self/exe" => VfsNode::ProcSelfExe,
         "/proc/self" => VfsNode::Dir(3),
         _ => {
@@ -500,6 +506,7 @@ fn node_abs_path(node: VfsNode, out: &mut [u8; 256]) -> usize {
         VfsNode::SysFile(i) => SYS_PATHS[i as usize],
         VfsNode::DevTty0 => "/dev/tty0",
         VfsNode::DevInputEvent0 => "/dev/input/event0",
+        VfsNode::DevInputEvent1 => "/dev/input/event1",
         VfsNode::DevPtmx => "/dev/ptmx",
         VfsNode::DevPts(_) => "/dev/pts/0",
         VfsNode::ProcSelfExe => {
@@ -822,6 +829,7 @@ fn stat_path(path: &str, buf: usize, follow: bool) -> u64 {
         }
         VfsNode::DevTty0 => write_stat_rdev(buf, 0, 0o020600, 302, 0x0400),
         VfsNode::DevInputEvent0 => write_stat_rdev(buf, 0, 0o020600, 303, 0),
+        VfsNode::DevInputEvent1 => write_stat_rdev(buf, 0, 0o020600, 307, 0),
         VfsNode::DevPtmx => write_stat_rdev(buf, 0, 0o020666, 304, 0x0502),
         VfsNode::DevPts(n) => write_stat_rdev(buf, 0, 0o020600, 310 + n as u64, 0x0503),
         VfsNode::ProcSelfExe => {
@@ -896,6 +904,7 @@ fn stat_fd(fd: usize, buf: usize) -> u64 {
         }
         k if k == process::FD_TTY => write_stat(buf, 0, 0o020600, false, 302),
         k if k == process::FD_INPUT_EVENT0 => write_stat(buf, 0, 0o020600, false, 303),
+        k if k == process::FD_INPUT_EVENT2 => write_stat(buf, 0, 0o020600, false, 307),
         k if k == process::FD_PTY_MASTER => write_stat_rdev(buf, 0, 0o020666, 304, 0x0502),
         k if k == process::FD_PTY_SLAVE => write_stat_rdev(buf, 0, 0o020600, 310, 0x0503),
         k if k == process::FD_SOCKET => write_stat(buf, 0, 0o140777, false, 600),
@@ -1008,6 +1017,12 @@ fn open_node(node: VfsNode, flags: usize) -> u64 {
         }
         VfsNode::DevInputEvent0 => {
             match unsafe { process::fd_alloc(process::FD_INPUT_EVENT0 as u8, 0) } {
+                Some(fd) => fd as u64,
+                None => errno(-24),
+            }
+        }
+        VfsNode::DevInputEvent1 => {
+            match unsafe { process::fd_alloc(process::FD_INPUT_EVENT2 as u8, 0) } {
                 Some(fd) => fd as u64,
                 None => errno(-24),
             }
@@ -1232,6 +1247,14 @@ fn do_ioctl_linux(fd: usize, cmd: usize, arg: usize) -> u64 {
     if entry.kind as usize == process::FD_DRI {
         return crate::drm::ioctl_drm(entry.sock as usize, cmd, arg);
     }
+    // evdev (/dev/input/event0 = teclado, event1 = mouse): o KDrive
+    // exige EVIOCGRAB + EVIOCGBIT na habilitacao (ver kernel::input).
+    if entry.kind as usize == process::FD_INPUT_EVENT0 {
+        return crate::input::ioctl(crate::input::DEV_KBD, cmd, arg);
+    }
+    if entry.kind as usize == process::FD_INPUT_EVENT2 {
+        return crate::input::ioctl(crate::input::DEV_MOUSE, cmd, arg);
+    }
     // FIONBIO (0x5421): poe/tira O_NONBLOCK num socket. O libxtrans do
     // X usa p/ os sockets dos clientes; sem isso o read bloqueava para
     // sempre e o servidor nao aceitava novos clientes (2026-12-04).
@@ -1318,11 +1341,13 @@ fn ioctl_pty_slave(slave_ep: usize, cmd: usize, arg: usize) -> u64 {
                 for i in 0..60 {
                     w8(arg, i, 0);
                 }
-                // c_iflag = BRKINT|ICRNL|IXON (0x500), c_oflag = OPOST
-                // (0x1), c_cflag = CS8|CREAD (0x1CB), c_lflag = ICANON|
-                // ECHO|ISIG (0x8A3B & 0xFFFF = 0xA3B). Valores do Linux.
+                // c_iflag = BRKINT|ICRNL|IXON (0x500), c_oflag = OPOST|
+                // ONLCR (0x3, o armazenado no pty — o ash le e devolve
+                // no TCSETS), c_cflag = CS8|CREAD (0x1CB), c_lflag =
+                // ICANON|ECHO|ISIG (0x8A3B & 0xFFFF = 0xA3B).
+                // Valores do Linux.
                 w32(arg, 0, 0x500); // c_iflag
-                w32(arg, 4, 0x1); // c_oflag
+                w32(arg, 4, crate::pty::pty_oflag(slave_ep)); // c_oflag
                 w32(arg, 8, 0x1CB); // c_cflag (B38400|CS8|CREAD)
                 w32(arg, 12, 0xA3B); // c_lflag (ISIG|ICANON|ECHO|...)
                 w8(arg, 16, 0); // c_line
@@ -1340,7 +1365,16 @@ fn ioctl_pty_slave(slave_ep: usize, cmd: usize, arg: usize) -> u64 {
             }
             0
         }
-        TCSETS | TCSETSW | TCSETSF => 0, // aceita e ignora
+        TCSETS | TCSETSW | TCSETSF => {
+            // Guarda o c_oflag (offset 4) p/ a disciplina de saida
+            // (ONLCR): o ash le o termios, muda o lflag e devolve —
+            // o oflag vem junto. O resto continua ignorado.
+            if arg != 0 && syscall::user_range_ok(arg, 60) {
+                let oflag = r32(arg, 4);
+                crate::pty::pty_set_oflag(slave_ep, oflag);
+            }
+            0
+        }
         TIOCGWINSZ => {
             // struct winsize (8 bytes): o tamanho posto pelo st no
             // master via TIOCSWINSZ (default 24x80).
@@ -1760,7 +1794,10 @@ fn do_pread_pwrite(fd: usize, buf: usize, count: usize, off: usize, is_write: bo
 }
 
 fn do_sendfile(out_fd: usize, in_fd: usize, offset_addr: usize, count: usize) -> u64 {
-    let mut buf = [0u8; 4096];
+    // Buffer de 512 bytes (era 4096): o do_read chamado abaixo tambem
+    // tinha um buffer de 4096 na stack — os dois juntos estouravam a
+    // stack de kernel de 8 KB (mesma classe do bug do ptyio, 2026-12-04).
+    let mut buf = [0u8; 512];
     let mut total = 0usize;
     let mut off: Option<usize> = None;
     if offset_addr != 0 {
@@ -1770,7 +1807,7 @@ fn do_sendfile(out_fd: usize, in_fd: usize, offset_addr: usize, count: usize) ->
         off = Some(unsafe { *(offset_addr as *const usize) });
     }
     while total < count {
-        let want = core::cmp::min(4096, count - total);
+        let want = core::cmp::min(512, count - total);
         let n = match off {
             Some(o) => {
                 let r = do_pread_pwrite(in_fd, buf.as_mut_ptr() as usize, want, o + total, false);
@@ -1844,15 +1881,31 @@ fn do_select_linux(
     // pollfd {fd:i32, events:i16, revents:i16} na stack do kernel.
     let mut pfds: [u64; 64] = [0; 64];
     let mut n = 0usize;
-    let mut write_only: [bool; 64] = [false; 64];
+    let mut want_w: [bool; 64] = [false; 64];
+    let mut want_r: [bool; 64] = [false; 64];
     for fd in 0..nfds {
         let want_read = fd_isset(readfds, fd);
         let want_write = fd_isset(writefds, fd);
         if !want_read && !want_write {
             continue;
         }
-        pfds[n] = (fd as u64) | (1u64 << 32); // POLLIN
-        write_only[n] = want_write && !want_read;
+        // BUG (2026-12-04, digitação no st): o events só tinha
+        // POLLIN (1) — mesmo com o fd em writefds, o poll nunca
+        // testava POLLOUT. O st, em ttywriteraw(), faz pselect com
+        // o pty master em readfds E writefds esperando ele ficar
+        // gravável; sem POLLOUT o pselect voltava sempre 0 e o st
+        // girava para sempre sem escrever as teclas. Agora o events
+        // leva POLLIN (se em readfds) e/ou POLLOUT (se em writefds).
+        let mut ev: u64 = 0;
+        if want_read {
+            ev |= 1; // POLLIN
+        }
+        if want_write {
+            ev |= 4; // POLLOUT
+        }
+        pfds[n] = (fd as u64) | (ev << 32);
+        want_r[n] = want_read;
+        want_w[n] = want_write;
         n += 1;
     }
     let ms = if timeout_ms == usize::MAX {
@@ -1899,20 +1952,31 @@ fn do_select_linux(
     for i in 0..n {
         let fd = (pfds[i] & 0xFFFF_FFFF) as usize;
         let revents = ((pfds[i] >> 48) & 0xFFFF) as u16;
-        if write_only[i] {
-            // Escrita: pronto se o fd for valido.
+        // BUG (2026-12-04): o ramo antigo testava fd_isset(writefds)
+        // DEPOIS de zerar o writefds (sempre falso) e só tratava o
+        // caso write-only — um fd em readfds E writefds nunca tinha
+        // o bit de escrita restaurado, mesmo com POLLOUT no revents.
+        // Agora usa os flags salvos (want_r/want_w) e conta o fd uma
+        // só vez, pronto p/ leitura e/ou escrita.
+        let mut ready = false;
+        if want_r[i] && (revents & 1) != 0 {
+            fd_set_bit(readfds, fd);
+            ready = true;
+        }
+        if want_w[i] && (revents & 4) != 0 {
+            fd_set_bit(writefds, fd);
+            ready = true;
+        }
+        if want_w[i] && !want_r[i] {
+            // Escrita pura: pronto se o fd for valido (comportamento
+            // antigo — o poll nao reporta POLLOUT p/ fd nao-socket).
             if unsafe { process::fd_get(fd) }.is_some() {
                 fd_set_bit(writefds, fd);
-                count += 1;
+                ready = true;
             }
-        } else if revents & 1 != 0 {
-            fd_set_bit(readfds, fd);
+        }
+        if ready {
             count += 1;
-            // Se o fd tambem estava em writefds, marca la tambem.
-            if fd_isset(writefds, fd) {
-                // (o bit ja foi zerado acima; remarca)
-                fd_set_bit(writefds, fd);
-            }
         }
     }
     let _ = ready;
@@ -2203,6 +2267,7 @@ fn do_statx(dirfd: usize, path_addr: usize, flags: usize, buf: usize) -> u64 {
         }
         VfsNode::DevTty0 => (0, 0o020600, 302, false),
         VfsNode::DevInputEvent0 => (0, 0o020600, 303, false),
+        VfsNode::DevInputEvent1 => (0, 0o020600, 307, false),
         VfsNode::DevPtmx => (0, 0o020666, 304, false),
         VfsNode::DevPts(n) => (0, 0o020600, 310 + n as u64, false),
         VfsNode::ProcSelfExe => (0, 0o100755, 1, false),
@@ -2507,7 +2572,8 @@ pub fn linux_syscall_dispatch(
         }
         7 => {
             // poll(fds, nfds, timeout_ms). timeout -1 = infinito.
-            syscall::do_poll(a1, a2, a3) as u64
+            let r = syscall::do_poll(a1, a2, a3) as u64;
+            r
         }
         8 => syscall::do_lseek(a1, a2, a3) as u64,
         9 => {
@@ -2554,7 +2620,7 @@ pub fn linux_syscall_dispatch(
             match node {
                 VfsNode::NotFound => errno(-2),
                 VfsNode::File(_) | VfsNode::Dir(_) | VfsNode::DevNull | VfsNode::DevFb0
-                | VfsNode::DevTty0 | VfsNode::DevInputEvent0 | VfsNode::DevPtmx
+                | VfsNode::DevTty0 | VfsNode::DevInputEvent0 | VfsNode::DevInputEvent1 | VfsNode::DevPtmx
                 | VfsNode::DevPts(_) | VfsNode::DevDri | VfsNode::DevDriRender
                 | VfsNode::ProcSelfExe | VfsNode::SysFile(_) => {
                     if a2 & 2 != 0 {
@@ -2565,11 +2631,24 @@ pub fn linux_syscall_dispatch(
                             _ => errno(-30),
                         }
                     } else if a2 & 1 != 0 {
-                        // X_OK: so arquivos .elf (e diretorios).
+                        // X_OK: arquivo executavel. Antes era so o
+                        // sufixo ".elf" no caminho — mas os modulos do
+                        // fvwm (/usr/libexec/fvwm/2.6.9/FvwmIconMan, sem
+                        // sufixo) e os binarios /bin/* tambem sao ELF e
+                        // o fvwm procura modulos com access(X_OK). O
+                        // teste certo e o magic ELF no conteudo (o
+                        // execve do kernel tambem carrega por magic,
+                        // nao por extensao).
                         match node {
                             VfsNode::Dir(_) => 0,
                             VfsNode::File(i) => {
-                                if initramfs::FILES[i].path.ends_with(".elf") {
+                                let d = initramfs::FILES[i].data;
+                                if d.len() >= 4
+                                    && d[0] == 0x7f
+                                    && d[1] == b'E'
+                                    && d[2] == b'L'
+                                    && d[3] == b'F'
+                                {
                                     0
                                 } else {
                                     errno(-13)
@@ -2604,7 +2683,8 @@ pub fn linux_syscall_dispatch(
                 }
                 ms
             };
-            do_select_linux(a1, a2, a3, a4, timeout_ms)
+            let r = do_select_linux(a1, a2, a3, a4, timeout_ms);
+            r
         }
         24 => {
             syscall::do_yield();

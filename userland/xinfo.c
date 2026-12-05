@@ -18,6 +18,8 @@ int xinfo_err_handler(Display *dpy, XErrorEvent *ev) {
     return 0;
 }
 
+static int g_max_depth = -1; // -1 = sem limite; "xinfo top" = so raiz + nivel 1
+
 static void print_tree(Display *dpy, Window w, int depth) {
     Window root, parent, *children = NULL;
     unsigned int nchildren = 0;
@@ -41,12 +43,18 @@ static void print_tree(Display *dpy, Window w, int depth) {
                depth * 2, "", w, name ? name : "");
     }
     if (name) XFree(name);
+    if (g_max_depth >= 0 && depth >= g_max_depth) {
+        if (children) XFree(children);
+        return;
+    }
     for (unsigned int i = 0; i < nchildren; i++)
         print_tree(dpy, children[i], depth + 1);
     if (children) XFree(children);
 }
 
-int main(void) {
+int main(int argc, char **argv) {
+    if (argc > 1 && !strcmp(argv[1], "top"))
+        g_max_depth = 1;
     // stdout sem buffer: o serial nao e tty e a saida ficaria presa
     // no buffer se o programa travar no meio do XOpenDisplay.
     setvbuf(stdout, NULL, _IONBF, 0);

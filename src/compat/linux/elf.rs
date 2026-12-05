@@ -524,6 +524,11 @@ pub fn copy_user_argv(
             if ptr == 0 {
                 break;
             }
+            // Filho de fork: a string pode estar na stack do PAI (o
+            // ponteiro, guardado no heap compartilhado, nao foi
+            // rebaseado no fork). Traduz p/ a stack do filho, que tem
+            // a copia feita no fork (antes do pai reutilizar a stack).
+            let ptr = crate::process::translate_fork_stack_ptr(ptr);
             let buf = &mut *base.add(i);
             let len = user_cstr_copy(ptr, buf)?;
             out[count] = core::slice::from_raw_parts(

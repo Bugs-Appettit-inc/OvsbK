@@ -55,7 +55,7 @@ $(BUILD_DIR)/drm-test.elf: drm-test.c link.ld
 # egl-test (Fase 7): cliente EGL/GLES2 minimo p/ validar o Mesa virgl.
 # Binario musl estatico (o loader ET_DYN/PIE nao funciona; ver
 # PROGRESS.md). Usa -Ttext-segment (o -Ttext sozinho NAO move o 1o
-# LOAD). Base 0x30000000 — longe do shell (0x03000000), da arena anon
+# LOAD). Base 0x36000000 — longe do shell (0x30000000), da arena anon
 # (0x05000000-0x07000000) e do openbox/st (0x10000000/0x20000000).
 # O Mesa foi compilado estatico (xorg-build/mesa-static.patch):
 # libgallium-25.2.8.so e um ARQUIVO .a com esse nome (name_suffix do
@@ -91,7 +91,7 @@ $(BUILD_DIR)/egl-test: egl-test.c
 	$(MUSL_CC) -static -no-pie -Os -fno-stack-protector -fno-pie \
 		-I$(MESA_INC) -I../xorg-build/sysroot/usr/include \
 		-I../xorg-build/sysroot/usr/include/libdrm \
-		-Wl,-Ttext-segment=0x30000000 -Wl,--build-id=sha1 \
+		-Wl,-Ttext-segment=0x36000000 -Wl,--build-id=sha1 \
 		-Wl,-u,pthread_mutexattr_init -Wl,-u,pthread_mutexattr_settype \
 		-Wl,-u,pthread_mutexattr_destroy \
 		-o $@ egl-test.c $(MESA_LIBS)
@@ -117,11 +117,11 @@ $(BUILD_DIR)/xinfo: xinfo.c
 		$(SYSROOT_LIB)/libXau.a $(SYSROOT_LIB)/libXdmcp.a
 
 # socktest: sonda crua do socket do X (sem libX11): connect no caminho
-# de arquivo e no abstrato + write/poll/read. Base 0x31100000.
+# de arquivo e no abstrato + write/poll/read. Base 0x31800000.
 $(BUILD_DIR)/socktest: socktest.c
 	@mkdir -p $(BUILD_DIR)
 	$(MUSL_CC) -static -no-pie -Os -fno-stack-protector -fno-pie \
-		-Wl,-Ttext-segment=0x31100000 -Wl,--build-id=sha1 \
+		-Wl,-Ttext-segment=0x31800000 -Wl,--build-id=sha1 \
 		-o $@ socktest.c
 
 # ptytest: diagnostico do openpty() do st (posix_openpt, grantpt,
@@ -131,6 +131,70 @@ $(BUILD_DIR)/ptytest: ptytest.c
 	$(MUSL_CC) -static -no-pie -Os -fno-stack-protector -fno-pie \
 		-Wl,-Ttext-segment=0x31200000 -Wl,--build-id=sha1 \
 		-o $@ ptytest.c
+
+# ptyio: teste do caminho de dados do pty (master -> slave -> cat ->
+# master). Base 0x31E00000.
+$(BUILD_DIR)/ptyio: ptyio.c
+	@mkdir -p $(BUILD_DIR)
+	$(MUSL_CC) -static -no-pie -Os -fno-stack-protector -fno-pie \
+		-I../xorg-build/sysroot/usr/include \
+		-Wl,-Ttext-segment=0x31E00000 -Wl,--build-id=sha1 \
+		-o $@ ptyio.c
+
+# ximtest: diagnostico do XIM (XOpenIM/XCreateIC). Cliente X; base
+# 0x31600000. Ferramenta de teste — NAO vai no xstart normal.
+$(BUILD_DIR)/ximtest: ximtest.c
+	@mkdir -p $(BUILD_DIR)
+	$(MUSL_CC) -static -no-pie -Os -fno-stack-protector -fno-pie \
+		-I../xorg-build/sysroot/usr/include \
+		-Wl,-Ttext-segment=0x31600000 -Wl,--build-id=sha1 \
+		-o $@ ximtest.c \
+		$(SYSROOT_LIB)/libX11.a $(SYSROOT_LIB)/libxcb.a \
+		$(SYSROOT_LIB)/libXau.a $(SYSROOT_LIB)/libXdmcp.a
+
+# xkeypty: cliente X minimo p/ isolar a digitacao no st (KeyPress ->
+# pty master -> ash -> eco). Base 0x32600000 (livre, alinhada a 2 MB).
+$(BUILD_DIR)/xkeypty: xkeypty.c
+	@mkdir -p $(BUILD_DIR)
+	$(MUSL_CC) -static -no-pie -Os -fno-stack-protector -fno-pie \
+		-I../xorg-build/sysroot/usr/include \
+		-Wl,-Ttext-segment=0x32600000 -Wl,--build-id=sha1 \
+		-o $@ xkeypty.c \
+		$(SYSROOT_LIB)/libX11.a $(SYSROOT_LIB)/libxcb.a \
+		$(SYSROOT_LIB)/libXau.a $(SYSROOT_LIB)/libXdmcp.a
+
+# xevtest: diagnostico do teclado X (grab + imprime keycodes). Cliente
+# X; base 0x31C00000. Ferramenta de teste — NAO vai no xstart normal.
+$(BUILD_DIR)/xevtest: xevtest.c
+	@mkdir -p $(BUILD_DIR)
+	$(MUSL_CC) -static -no-pie -Os -fno-stack-protector -fno-pie \
+		-I../xorg-build/sysroot/usr/include \
+		-Wl,-Ttext-segment=0x31C00000 -Wl,--build-id=sha1 \
+		-o $@ xevtest.c \
+		$(SYSROOT_LIB)/libX11.a $(SYSROOT_LIB)/libxcb.a \
+		$(SYSROOT_LIB)/libXau.a $(SYSROOT_LIB)/libXdmcp.a
+
+# xfocus: foco inicial do desktop (warp do ponteiro p/ o centro da
+# maior janela + XSetInputFocus). Cliente X; base 0x31400000.
+$(BUILD_DIR)/xfocus: xfocus.c
+	@mkdir -p $(BUILD_DIR)
+	$(MUSL_CC) -static -no-pie -Os -fno-stack-protector -fno-pie \
+		-I../xorg-build/sysroot/usr/include \
+		-Wl,-Ttext-segment=0x31400000 -Wl,--build-id=sha1 \
+		-o $@ xfocus.c \
+		$(SYSROOT_LIB)/libX11.a $(SYSROOT_LIB)/libxcb.a \
+		$(SYSROOT_LIB)/libXau.a $(SYSROOT_LIB)/libXdmcp.a
+
+# xwallpaper: wallpaper PNG como fundo da raiz do X (XSetWindow-
+# BackgroundPixmap). Cliente X com libX11 + stb_image; base 0x31A00000.
+$(BUILD_DIR)/xwallpaper: xwallpaper.c wallpaper/stb_image.h
+	@mkdir -p $(BUILD_DIR)
+	$(MUSL_CC) -static -no-pie -Os -fno-stack-protector -fno-pie \
+		-I../xorg-build/sysroot/usr/include \
+		-Wl,-Ttext-segment=0x31A00000 -Wl,--build-id=sha1 \
+		-o $@ xwallpaper.c \
+		$(SYSROOT_LIB)/libX11.a $(SYSROOT_LIB)/libxcb.a \
+		$(SYSROOT_LIB)/libXau.a $(SYSROOT_LIB)/libXdmcp.a
 
 # Alvos da Fase 6 (servidor X, WM, terminal) — adicionados depois.
 x11: $(BUILD_DIR)/x11.elf $(BUILD_DIR)/wm.elf $(BUILD_DIR)/term.elf

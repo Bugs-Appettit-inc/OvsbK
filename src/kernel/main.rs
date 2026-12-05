@@ -35,6 +35,7 @@ mod drm; // Fase 7: DRM minimo (/dev/dri/card0, virgl)
 mod epoll;
 mod idt;
 mod initramfs;
+mod input; // evdev (struct input_event) p/ o X: event0/event1
 mod keyboard;
 mod process;
 mod pty;
@@ -80,7 +81,7 @@ fn serial_init() {
 }
 
 /// Escreve um byte no COM1 com polling do LSR bit 5 (THRE).
-fn serial_write_byte(byte: u8) {
+pub(crate) fn serial_write_byte(byte: u8) {
     unsafe {
         // Aguarda a UART aceitar o byte (transmitter holding empty).
         while {
@@ -275,9 +276,9 @@ pub extern "C" fn kmain(_magic: u32, mb_info: u32) -> ! {
         process::set_current_pid((*test_p).pid);
         // Watchpoint de hardware (debug do crash xstart 2026-12-04):
         // vigia a base da stack de kernel do pid 5 (sessao, 3a fatia
-        // de 8 KB da arena 0x07000000) — o corruptor zerou a stack
+        // de 8 KB da arena 0x0E000000) — o corruptor zerou a stack
         // inteira dela e a #DB vai revelar o RIP do escritor.
-        process::arm_watchpoint(0x0700_4000);
+        process::arm_watchpoint(0x0E00_4000);
         process::enter_userland(test_p);
     }
 }

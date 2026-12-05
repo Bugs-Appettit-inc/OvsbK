@@ -34,6 +34,13 @@ struct Pty {
     // Padrao 24x80 (o que o ioctl do slave devolvia fixo antes).
     rows: u16,
     cols: u16,
+    // c_oflag do termios do slave (output processing). Padrao
+    // OPOST|ONLCR (0x3): o `\n` que o ash escreve vira `\r\n` no
+    // master, e o st (emulador de terminal) volta a coluna 0 — sem
+    // isso o cursor desce mas nao volta, e a saida sai deslocada
+    // p/ a direita (bug 2026-12-04, print desktop-input-3).
+    // O TCSETS do slave atualiza; o TCGETS devolve.
+    oflag: u32,
 }
 
 impl Pty {
@@ -44,6 +51,7 @@ impl Pty {
             slave_ep: usize::MAX,
             rows: 24,
             cols: 80,
+            oflag: 0x3, // OPOST|ONLCR
         }
     }
 }
@@ -73,6 +81,7 @@ pub fn pty_create() -> Option<(usize, usize, u8)> {
                 slave_ep: slave,
                 rows: 24,
                 cols: 80,
+                oflag: 0x3, // OPOST|ONLCR
             };
             let num = i as u8;
             *NEXT_NUM.lock() = (i as u8 + 1) % MAX_PTYS as u8;
@@ -127,6 +136,35 @@ pub fn pty_set_winsize(ep: usize, rows: u16, cols: u16) {
             return;
         }
     }
+}
+
+/// c_oflag do termios do slave de um pty, dado qualquer um dos
+/// endpoints. Default OPOST|ONLCR (0x3) se o pty nao existir.
+pub fn pty_oflag(ep: usize) -> u32 {
+    let ptys = PTYS.lock();
+    for p in ptys.iter() {
+        if p.used && (p.master_ep == ep || p.slave_ep == ep) {
+            return p.oflag;
+        }
+    }
+    0x3
+}
+
+/// Poe o c_oflag do termios do slave (via TCSETS no slave).
+pub fn pty_set_oflag(ep: usize, oflag: u32) {
+    let mut ptys = PTYS.lock();
+    for p in ptys.iter_mut() {
+        if p.used && (p.master_ep == ep || p.slave_ep == ep) {
+            p.oflag = oflag;
+            return;
+        }
+    }
+}
+
+/// true se a saida do slave deve traduzir `\n` -> `\r\n` (ONLCR):
+/// OPOST (0x1) e ONLCR (0x2) ligados no c_oflag.
+pub fn pty_onlcr(ep: usize) -> bool {
+    pty_oflag(ep) & 0x3 == 0x3
 }
 
 /// Libera um pty (quando o master fecha). Destroi o endpoint master

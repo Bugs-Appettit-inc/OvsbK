@@ -62,6 +62,19 @@ pub struct MouseState {
     pub overflow_count: u64,
 }
 
+/// Pacote PS/2 completo, ja traduzido p/ deltas de tela.
+/// Devolvido por `process_byte` quando o 3o byte fecha o pacote;
+/// o driver (ps2_mouse.rs) empurra os eventos evdev a partir dele.
+/// `dx`/`dy` sao deltas de tela (dy positivo = para baixo, como o
+/// REL_Y do evdev) ja com o clamp aplicado; `old`/`new` sao os
+/// botoes antes/depois do pacote.
+#[derive(Clone, Copy, Debug)]
+pub struct MousePacket {
+    pub dx: i32,
+    pub dy: i32,
+    pub old: MouseButtons,
+    pub new: MouseButtons,
+}
 /// Decodificador de pacotes PS/2 + estado do mouse.
 ///
 /// É `Mutex` porque o estado é global e o kernel é single-thread; a lógica
@@ -153,13 +166,15 @@ impl Mouse {
     }
 
     /// Aplica um pacote completo de 3 bytes ao estado (como `apply_packet`).
-    fn apply_packet(m: &mut Inner) {
+    /// Devolve o pacote traduzido p/ deltas de tela (ou None se houve
+    /// overflow — o estado nao muda e nao ha evento evdev).
+    fn apply_packet(m: &mut Inner) -> Option<MousePacket> {
         let flags = m.packet[0];
 
         if flags & OVERFLOW_MASK != 0 {
             m.overflow = true;
             m.overflow_count += 1;
-            return;
+            return None;
         }
 
         let x_byte = m.packet[1] as i32;
@@ -169,6 +184,9 @@ impl Mouse {
         let dx = if flags & 0x10 != 0 { x_byte - 256 } else { x_byte };
         let dy = if flags & 0x20 != 0 { y_byte - 256 } else { y_byte };
 
+        let old = m.buttons;
+        let old_x = m.x;
+        let old_y = m.y;
         m.x = Self::clamp(m.x + dx, 0, SCREEN_WIDTH - 1);
         m.y = Self::clamp(m.y - dy, 0, SCREEN_HEIGHT - 1);
         m.buttons = MouseButtons {
@@ -177,11 +195,18 @@ impl Mouse {
             right: flags & 0x02 != 0,
         };
         m.overflow = false;
+        Some(MousePacket {
+            dx: m.x - old_x,
+            dy: m.y - old_y,
+            old,
+            new: m.buttons,
+        })
     }
 
     /// Alimenta um byte do stream PS/2. Máquina de 3 estágios com o bit de
-    /// sincronização no primeiro byte.
-    pub fn process_byte(&self, byte: u8) {
+    /// sincronização no primeiro byte. Devolve o pacote completo (deltas
+    /// de tela + botoes) quando o 3o byte fecha o pacote, ou None.
+    pub fn process_byte(&self, byte: u8) -> Option<MousePacket> {
         let mut m = self.inner.lock();
         Self::push_raw(&mut m, byte);
         match m.packet_cycle {
@@ -190,17 +215,22 @@ impl Mouse {
                     m.packet[0] = byte;
                     m.packet_cycle = 1;
                 }
+                None
             }
             1 => {
                 m.packet[1] = byte;
                 m.packet_cycle = 2;
+                None
             }
             2 => {
                 m.packet[2] = byte;
                 m.packet_cycle = 0;
-                Self::apply_packet(&mut m);
+                Self::apply_packet(&mut m)
             }
-            _ => m.packet_cycle = 0,
+            _ => {
+                m.packet_cycle = 0;
+                None
+            }
         }
     }
 

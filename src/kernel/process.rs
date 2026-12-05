@@ -61,6 +61,10 @@ pub const FD_STD: usize = 14;
 /// ioctls: DRM_IOCTL_VIRTGPU_* + VERSION/GET_CAP/GEM_CLOSE.
 pub const FD_DRI: usize = 15;
 
+/// /dev/input/event1 (mouse evdev, struct input_event): `sock` nao
+/// usado (0). ioctls: EVIOCGRAB/EVIOCGBIT (ver kernel::input).
+pub const FD_INPUT_EVENT2: usize = 17;
+
 /// Arquivo do /sys minimo (Fase 7, libdrm): `sock` = indice em
 /// syscalls::SYS_FILES (uevent/vendor/device/... do virtio-gpu).
 /// Somente leitura; o conteudo vem de uma tabela estatica.
@@ -161,7 +165,18 @@ pub struct PCB {
     /// regiao da arena 0x04000000.
     pub user_stack_base: usize,
     pub user_stack_size: usize,
-    /// Topo da stack de kernel propria do processo (arena 0x07000000,
+    /// Base da stack do PAI no momento do fork (0 = nao e filho de
+    /// fork ou ja deu execve). O ORRA tem um so espaco de endereco e
+    /// o fork copia a stack do pai p/ uma arena nova — mas ponteiros
+    /// p/ a stack do pai guardados na memoria compartilhada (heap,
+    /// ex.: o `args` do fvwm apontando p/ `arg2` na stack) continuam
+    /// apontando p/ a stack do PAI. O pai reusa a stack (ex.: formata
+    /// o argv do proximo modulo no mesmo slot) e o filho le dado
+    /// velho no execve (bug real 2026-12-04: FvwmIconMan recebeu fd 9
+    /// — do FvwmPager — em vez de 7). O execve traduz esses ponteiros
+    /// p/ a stack do filho com esta base (ver translate_fork_stack_ptr).
+    pub fork_parent_stack_base: usize,
+    /// Topo da stack de kernel propria do processo (arena 0x0E000000,
     /// 8 KB). Cada processo user tem a sua: sem isso, dois processos
     /// user em syscall colidiriam na mesma TSS rsp0 (Fase 5).
     pub kernel_stack_top: usize,
@@ -215,10 +230,14 @@ pub struct PCB {
 }
 
 /// Arena de stacks de usuario (RAM, identity-mapped): 0x04000000,
-/// 64 KB por processo. Arena de stacks de kernel: 0x07000000, 8 KB.
+/// 64 KB por processo. Arena de stacks de kernel: 0x0E000000, 8 KB.
+/// (Era 0x07000000; mudada em 2026-12-04 p/ a arena anon crescer de
+/// 32 MB p/ 48 MB e cobrir 0x05000000-0x08000000. 0x0E000000 fica
+/// depois da imagem do kernel (~0x0C06....) e antes dos slots ET_DYN
+/// (0x10000000); 64 stacks cabem em 0x0E000000-0x0E080000.)
 pub const USER_STACK_ARENA: usize = 0x0400_0000;
 pub const USER_STACK_ARENA_SIZE: usize = 0x10000;
-pub const KERNEL_STACK_ARENA: usize = 0x0700_0000;
+pub const KERNEL_STACK_ARENA: usize = 0x0E00_0000;
 pub const KERNEL_STACK_ARENA_SIZE: usize = 0x2000;
 static mut NEXT_USER_STACK: usize = USER_STACK_ARENA;
 static mut NEXT_KERNEL_STACK: usize = KERNEL_STACK_ARENA;
@@ -305,7 +324,7 @@ pub fn sched_trace_dump() {
 /// kernel de um processo (crash xstart 2026-12-04). Arma um breakpoint
 /// de escrita de 8 bytes em `addr`: qualquer escrita la gera #DB
 /// (vec 1) e o isr_default imprime o RIP do escritor. O endereco
-/// escolhido e a BASE da stack de kernel do pid 5 (0x07004000): o
+/// escolhido e a BASE da stack de kernel do pid 5 (0x0E004000): o
 /// proprio pid 5 so usa o topo da stack (~1 KB), nunca a base — so o
 /// corruptor escreve la. DR7 = L0|G0 (bits 0-1) | R/W0=01 (write,
 /// bit 16) | LEN0=10 (8 bytes, bit 19) = 0x90003.
@@ -362,6 +381,36 @@ unsafe fn current_pcb() -> *mut PCB {
         p = (*p).next;
     }
     core::ptr::null_mut()
+}
+
+/// Traduz um ponteiro de usuario que aponta p/ a stack do PAI (no
+/// momento do fork) p/ o endereco correspondente na stack do processo
+/// atual (filho do fork). Devolve o ponteiro inalterado se nao apontar
+/// p/ a stack do pai ou se o processo nao for filho de fork (base 0).
+/// Motivo: o ORRA tem um so espaco de endereco e o fork copia a stack
+/// do pai p/ uma arena nova, mas ponteiros p/ a stack do pai guardados
+/// na memoria compartilhada (heap) nao sao rebaseados — o pai reusa a
+/// stack e o filho le dado velho. O caso critico e o argv/envp do
+/// execve (ex.: fvwm passa os fds dos pipes do modulo em strings na
+/// stack; sem a traducao o FvwmIconMan recebia o fd do FvwmPager).
+pub unsafe fn translate_fork_stack_ptr(ptr: usize) -> usize {
+    let cur = current_pcb();
+    if cur.is_null() {
+        return ptr;
+    }
+    let pbase = (*cur).fork_parent_stack_base;
+    if pbase == 0 {
+        return ptr;
+    }
+    let cbase = (*cur).user_stack_base;
+    let csize = (*cur).user_stack_size;
+    if cbase == 0 || csize == 0 {
+        return ptr;
+    }
+    if ptr >= pbase && ptr < pbase + csize {
+        return cbase + (ptr - pbase);
+    }
+    ptr
 }
 
 // File descriptor helpers compartilhados pelas syscalls.
@@ -526,6 +575,9 @@ pub unsafe fn fd_close(fd: usize) -> bool {
     if entry.kind as usize == FD_DRI {
         crate::drm::file_close(entry.sock as usize);
     }
+    // evdev: fechar o event0/event1 solta o grab do X (o X
+    // crashando libera o teclado de volta p/ o shell).
+    crate::input::on_fd_close(entry.kind as usize);
     (*pcb).fds[fd] = FdEntry::none();
     true
 }
@@ -805,6 +857,10 @@ pub unsafe fn fork_current(
     let (cbase, ctop) = alloc_user_stack();
     (*child).user_stack_base = cbase;
     (*child).user_stack_size = USER_STACK_ARENA_SIZE;
+    // Guarda a base da stack do pai no fork: o execve traduz
+    // ponteiros p/ a stack do pai (guardados no heap compartilhado)
+    // p/ a stack do filho (ver translate_fork_stack_ptr).
+    (*child).fork_parent_stack_base = (*parent).user_stack_base;
     (*child).kernel_stack_top = alloc_kernel_stack();
     let pbase = (*parent).user_stack_base;
     let psize = (*parent).user_stack_size;
@@ -1150,8 +1206,8 @@ pub unsafe fn scheduler() {
                     // nao-zero (o zeramento pode comecar abaixo da arena
                     // de stacks, na cauda da arena anon — o tamanho
                     // denuncia o escritor) e sobe do topo idem.
-                    let arena_lo = 0x0600_0000usize;
-                    let arena_hi = 0x0701_0000usize;
+                    let arena_lo = 0x0700_0000usize;
+                    let arena_hi = 0x0801_0000usize;
                     let mut lo = top;
                     while lo > arena_lo {
                         if *(lo as *const usize).sub(1) != 0 {
