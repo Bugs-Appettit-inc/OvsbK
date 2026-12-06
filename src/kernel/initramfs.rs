@@ -262,17 +262,6 @@ pub static FILES: &[InitFile] = &[
         data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/fonts/truetype/DejaVuSans-Bold.ttf")),
     },
     InitFile {
-        path: "/bin/openbox",
-        // Openbox REAL 3.6.1 (musl estatico, ET_EXEC, -no-pie, stripped,
-        // 7,6 MB), compilado fora em 2026-12-04 com a pilha do sysroot
-        // (libX11/libxcb/libXext/libXrender/libXinerama/libXcursor/
-        // libXft + pango 1.52.2 + cairo 1.18.4 + harfbuzz 8.5.0 +
-        // glib + libxml2, tudo estatico, sem LTO). Fonte:
-        // xorg-build/src/openbox-3.6.1/ (autotools, --disable-xrandr
-        // --disable-startup-notification --disable-session-management).
-        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/openbox")),
-    },
-    InitFile {
         path: "/bin/fvwm",
         // fvwm REAL 2.6.9 (musl estatico, ET_EXEC, -no-pie, stripped,
         // 3,3 MB, base 0x32000000), compilado fora em 2026-12-04 com
@@ -321,22 +310,6 @@ pub static FILES: &[InitFile] = &[
         // o fvwm le este arquivo ao iniciar e sem ele os estilos
         // padrao nao carregam. Fonte: userland/xorg-data/fvwm-2.6.9/ (vendorizado de xorg-build/).
         data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/xorg-data/fvwm-2.6.9/ConfigFvwmDefaults")),
-    },
-    InitFile {
-        path: "/usr/share/themes/Clearlooks/openbox-3/themerc",
-        // Tema do Openbox: sem ele o openbox morre em "Unable to load
-        // a theme" (RrThemeNew retorna NULL e ele sai com code 1 —
-        // 2026-12-04). Procurado em $XDG_DATA_DIRS/themes (default
-        // /usr/share). Fonte: userland/xorg-data/openbox-3.6.1/ (vendorizado de xorg-build/).
-        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/xorg-data/openbox-3.6.1/Clearlooks/openbox-3/themerc")),
-    },
-    InitFile {
-        path: "/etc/xdg/openbox/rc.xml",
-        // Config do Openbox (default de fabrica): sem ele usa "simple
-        // defaults" (funciona, mas sem tema/rc explicito). Procurado
-        // em $XDG_CONFIG_DIRS/openbox/rc.xml (default /etc/xdg).
-        // Fonte: userland/xorg-data/openbox-3.6.1/rc.xml (vendorizado de xorg-build/).
-        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/xorg-data/openbox-3.6.1/rc.xml")),
     },
     InitFile {
         path: "/bin/st",
