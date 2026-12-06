@@ -113,6 +113,12 @@ pub static FILES: &[InitFile] = &[
         data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/musljob")),
     },
     InitFile {
+        path: "/bin/blktest",
+        // Fase 3 do roadmap, item 11: teste do disco virtio-blk
+        // (/dev/vda) — padrao por setor, pread/pwrite, casos de erro.
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/blktest.elf")),
+    },
+    InitFile {
         path: "/bin/egl-test",
         // Fase 7: cliente EGL/GLES2 minimo (Mesa virgl estatico, 20 MB).
         data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/egl-test")),
