@@ -338,6 +338,10 @@ fn dir_path(idx: u8) -> &'static str {
         33 => "/sys/class",
         34 => "/sys/class/block",
         35 => "/sys/class/net",
+        // Man pages (Fase 7 item 32): /usr/share/man/man1/*.1 em
+        // texto pre-formatado (o `man` proprio as le).
+        36 => "/usr/share/man",
+        37 => "/usr/share/man/man1",
         _ => "/etc",
     }
 }
@@ -535,7 +539,13 @@ fn resolve_path(path: &str, follow: bool) -> VfsNode {
         if !crate::ext2::mounted() {
             return VfsNode::NotFound;
         }
-        return match crate::ext2::lookup_path(s) {
+        // Item 32: sem follow, o lstat/readlink ve o proprio link.
+        let r = if follow {
+            crate::ext2::lookup_path(s)
+        } else {
+            crate::ext2::lookup_path_nofollow(s)
+        };
+        return match r {
             Ok(ino) => VfsNode::Ext2(ino),
             Err(_) => VfsNode::NotFound,
         };
@@ -589,6 +599,8 @@ fn resolve_path(path: &str, follow: bool) -> VfsNode {
         "/usr/share/fonts" => VfsNode::Dir(15),
         "/usr/share/fonts/X11" => VfsNode::Dir(16),
         "/usr/share/fonts/X11/misc" => VfsNode::Dir(17),
+        "/usr/share/man" => VfsNode::Dir(36),
+        "/usr/share/man/man1" => VfsNode::Dir(37),
         "/tmp" => VfsNode::Dir(18),
         "/dev/dri" => VfsNode::Dir(19),
         // /sys minimo (Fase 7, libdrm).
@@ -1002,7 +1014,9 @@ fn dir_entries(
         // lista os filhos imediatos (arquivos e subdiretorios)
         // varrendo o initramfs. Sem isso, o getdents do xkbcomp e do
         // X nestes diretorios voltava vazio.
-        5..=17 => {
+        // Item 32: /usr/share/man (36) lista "man1"; man1 (37) tem
+        // ~140 paginas e e paginada no do_getdents64.
+        5..=17 | 36 => {
             let prefix = dir_path(dir);
             let mut seen: [&'static str; 64] = [""; 64];
             let mut nseen = 0usize;
@@ -1126,8 +1140,17 @@ fn stat_path(path: &str, buf: usize, follow: bool) -> u64 {
     // /tmp/ (tmpfs, item 13): arvore de arquivos e diretorios.
     if path == "/tmp" || path.starts_with("/tmp/") {
         let rel = path.strip_prefix("/tmp/").unwrap_or("");
-        return match stat_tmp_info(rel) {
-            Some((size, mode, is_dir, ino)) => write_stat(buf, size, mode, is_dir, ino),
+        return match stat_tmp_info(rel, follow) {
+            Some((size, mode, is_dir, ino, atime, mtime)) => {
+                let r = write_stat(buf, size, mode, is_dir, ino);
+                if r == 0 {
+                    // atim/mtim/ctim (ctime = mtime no tmpfs).
+                    w64(buf, 72, atime as u64);
+                    w64(buf, 88, mtime as u64);
+                    w64(buf, 104, mtime as u64);
+                }
+                r
+            }
             None => errno(-2),
         };
     }
@@ -1313,20 +1336,35 @@ fn stat_path(path: &str, buf: usize, follow: bool) -> u64 {
     }
 }
 
-/// (tamanho, modo, is_dir, ino) de um caminho sob /tmp (relativo,
-/// sem o prefixo). Raiz: diretorio virtual 01777, ino 2.
-/// None = nao existe. Usado por stat_path e do_statx.
-fn stat_tmp_info(rel: &str) -> Option<(usize, u32, bool, u64)> {
+/// (tamanho, modo, is_dir, ino, atime, mtime) de um caminho sob
+/// /tmp (relativo, sem o prefixo). Raiz: diretorio virtual 01777,
+/// ino 2. None = nao existe. Usado por stat_path e do_statx.
+/// `follow` = false p/ lstat (o link em si, item 32).
+fn stat_tmp_info(rel: &str, follow: bool) -> Option<(usize, u32, bool, u64, u32, u32)> {
     if rel.is_empty() {
-        return Some((4096, 0o041777, true, 2));
+        return Some((4096, 0o041777, true, 2, 0, 0));
     }
-    match crate::tmpfs::tmp_lookup(rel.as_bytes(), false) {
-        Some(usize::MAX) => Some((4096, 0o041777, true, 2)),
-        Some(idx) => crate::tmpfs::tmp_node_info(idx).map(|(size, mode, is_dir, ino)| {
-            // Diretorio: garante o sticky bit no modo (o X exige
-            // 01777 em /tmp/.X11-unix).
-            (size, if is_dir { mode | 0o1000 } else { mode }, is_dir, ino)
-        }),
+    let idx = if follow {
+        crate::tmpfs::tmp_lookup(rel.as_bytes(), false)
+    } else {
+        crate::tmpfs::tmp_lookup_nofollow(rel.as_bytes(), false)
+    };
+    match idx {
+        Some(usize::MAX) => Some((4096, 0o041777, true, 2, 0, 0)),
+        Some(idx) => crate::tmpfs::tmp_node_info(idx).map(
+            |(size, mode, is_dir, ino, atime, mtime)| {
+                // Diretorio: garante o sticky bit no modo (o X exige
+                // 01777 em /tmp/.X11-unix).
+                (
+                    size,
+                    if is_dir { mode | 0o1000 } else { mode },
+                    is_dir,
+                    ino,
+                    atime,
+                    mtime,
+                )
+            },
+        ),
         None => None,
     }
 }
@@ -1400,15 +1438,31 @@ fn stat_fd(fd: usize, buf: usize) -> u64 {
         }
         k if k == process::FD_TMP => {
             let idx = entry.sock as usize;
-            let size = crate::tmpfs::tmp_len(idx);
-            write_stat(buf, size, 0o100644, false, 500 + idx as u64)
+            match crate::tmpfs::tmp_node_info(idx) {
+                Some((size, mode, _, ino, atime, mtime)) => {
+                    let r = write_stat(buf, size, mode, false, ino);
+                    if r == 0 {
+                        w64(buf, 72, atime as u64);
+                        w64(buf, 88, mtime as u64);
+                        w64(buf, 104, mtime as u64);
+                    }
+                    r
+                }
+                None => errno(-9),
+            }
         }
         k if k == process::FD_TMPDIR => {
             // Diretorio do tmpfs (item 13): `sock` = indice do no.
             let idx = entry.sock as usize;
             match crate::tmpfs::tmp_node_info(idx) {
-                Some((_, mode, _, ino)) => {
-                    write_stat(buf, 4096, mode | 0o1000, true, ino)
+                Some((_, mode, _, ino, atime, mtime)) => {
+                    let r = write_stat(buf, 4096, mode | 0o1000, true, ino);
+                    if r == 0 {
+                        w64(buf, 72, atime as u64);
+                        w64(buf, 88, mtime as u64);
+                        w64(buf, 104, mtime as u64);
+                    }
+                    r
                 }
                 None => errno(-9),
             }
@@ -2014,7 +2068,7 @@ fn open_tmp(rel: &str, flags: usize, mode: u32) -> u64 {
             return errno(-21); // a raiz /tmp como arquivo
         }
         if crate::tmpfs::tmp_node_info(idx)
-            .map(|(_, _, d, _)| d)
+            .map(|(_, _, d, _, _, _)| d)
             .unwrap_or(false)
         {
             return match unsafe {
@@ -2233,6 +2287,49 @@ fn dents_write_one(
     Some(written + reclen)
 }
 
+/// A `idx`-esima entrada de /bin (arquivos do initramfs primeiro,
+/// depois os symlinks), p/ o getdents64 paginado (item 32).
+fn bin_entry_at(idx: usize) -> Option<(&'static str, u8, u64)> {
+    let mut cur = 0usize;
+    for (j, f) in initramfs::FILES.iter().enumerate() {
+        if let Some(rest) = f.path.strip_prefix("/bin/") {
+            if !rest.is_empty() && !rest.contains('/') {
+                if cur == idx {
+                    return Some((rest, DT_REG, (j + 1) as u64));
+                }
+                cur += 1;
+            }
+        }
+    }
+    for (i, (link, _)) in initramfs::LINKS.iter().enumerate() {
+        if let Some(rest) = link.strip_prefix("/bin/") {
+            if !rest.is_empty() && !rest.contains('/') {
+                if cur == idx {
+                    return Some((rest, DT_LNK, 200 + i as u64));
+                }
+                cur += 1;
+            }
+        }
+    }
+    None
+}
+
+/// A `idx`-esima pagina de /usr/share/man/man1 (item 32).
+fn man_entry_at(idx: usize) -> Option<(&'static str, u8, u64)> {
+    let mut cur = 0usize;
+    for (j, f) in initramfs::FILES.iter().enumerate() {
+        if let Some(rest) = f.path.strip_prefix("/usr/share/man/man1/") {
+            if !rest.is_empty() && !rest.contains('/') {
+                if cur == idx {
+                    return Some((rest, DT_REG, (j + 1) as u64));
+                }
+                cur += 1;
+            }
+        }
+    }
+    None
+}
+
 fn do_getdents64(fd: usize, buf: usize, count: usize) -> u64 {
     let entry = match unsafe { process::fd_get(fd) } {
         Some(e) => e,
@@ -2318,7 +2415,13 @@ fn do_getdents64(fd: usize, buf: usize, count: usize) -> u64 {
             w64(base, 0, c.ino); // d_ino
             w64(base, 8, (written + reclen) as u64); // d_off (proxima)
             w16(base, 16, reclen as u16); // d_reclen
-            w8(base, 18, if c.is_dir { DT_DIR } else { DT_REG }); // d_type
+            w8(base, 18, if c.is_dir {
+                DT_DIR
+            } else if c.is_link {
+                DT_LNK
+            } else {
+                DT_REG
+            }); // d_type
             w_bytes(base, 19, name);
             w8(base, 19 + name.len(), 0);
             written += reclen;
@@ -2385,6 +2488,45 @@ fn do_getdents64(fd: usize, buf: usize, count: usize) -> u64 {
                 nlen += 1;
             }
             let nw = match dents_write_one(buf, written, count, ino, dtype, &name_buf[..nlen]) {
+                Some(v) => v,
+                None => break,
+            };
+            written = nw;
+            idx += 1;
+        }
+        unsafe {
+            let pcb = process::current_pcb_pub();
+            if !pcb.is_null() {
+                (*pcb).fds[fd].off = idx as u32;
+            }
+        }
+        return written as u64;
+    }
+    // /bin (sock 1) e /usr/share/man/man1 (sock 37) tem mais
+    // entradas que os 128 da dir_entries — e o `ls /bin` hoje so
+    // mostra 32 dos 63 arquivos (o list_dir corta em 32). Listagem
+    // paginada por indice (o off do fd e o indice global), sem
+    // array grande na stack do kernel (item 32; mesma classe de bug
+    // do tmp_link de 64 KB numa stack de 8 KB, 2026-12-04).
+    if entry.sock == 1 || entry.sock == 37 {
+        if count == 0 {
+            return 0;
+        }
+        if !syscall::user_range_ok(buf, count) {
+            return errno(-14);
+        }
+        let mut written = 0usize;
+        let mut idx = entry.off as usize;
+        loop {
+            let (name, dtype, ino) = match if entry.sock == 1 {
+                bin_entry_at(idx)
+            } else {
+                man_entry_at(idx)
+            } {
+                Some(v) => v,
+                None => break,
+            };
+            let nw = match dents_write_one(buf, written, count, ino, dtype, name.as_bytes()) {
                 Some(v) => v,
                 None => break,
             };
@@ -3534,7 +3676,9 @@ fn do_chmod_path(path: &str, mode: u32) -> u64 {
 
 fn do_statx(dirfd: usize, path_addr: usize, flags: usize, buf: usize) -> u64 {
     let _ = dirfd;
-    let _ = flags;
+    // Item 32: AT_SYMLINK_NOFOLLOW (0x100) — o `stat` do coreutils
+    // usa statx e sem isso o lstat de um link seguia o alvo.
+    let follow = flags & 0x100 == 0;
     let path = match syscall::user_path_str(path_addr) {
         Some(p) => p,
         None => return errno(-14),
@@ -3548,7 +3692,7 @@ fn do_statx(dirfd: usize, path_addr: usize, flags: usize, buf: usize) -> u64 {
     // a cada boot (2026-12-04).
     if path == "/tmp" || path.starts_with("/tmp/") {
         let rel = path.strip_prefix("/tmp/").unwrap_or("");
-        let (size, mode, is_dir, ino) = match stat_tmp_info(rel) {
+        let (size, mode, is_dir, ino, atime, mtime) = match stat_tmp_info(rel, follow) {
             Some(v) => v,
             None => return errno(-2),
         };
@@ -3564,9 +3708,13 @@ fn do_statx(dirfd: usize, path_addr: usize, flags: usize, buf: usize) -> u64 {
         w64(buf, 32, ino);
         w64(buf, 40, size as u64);
         w64(buf, 48, ((size + 511) / 512) as u64);
+        w64(buf, 64, atime as u64); // stx_atime.sec
+        w64(buf, 80, mtime as u64); // stx_mtime.sec
+        w64(buf, 96, mtime as u64); // stx_ctime.sec (ctime = mtime)
+        w64(buf, 112, atime as u64); // stx_btime.sec
         return 0;
     }
-    let node = resolve_path(path, true);
+    let node = resolve_path(path, follow);
     let (size, mode, ino, is_dir) = match node {
         VfsNode::File(i) => {
             let f = &initramfs::FILES[i];
@@ -3655,6 +3803,15 @@ fn do_statx(dirfd: usize, path_addr: usize, flags: usize, buf: usize) -> u64 {
     w64(buf, 32, ino);
     w64(buf, 40, size as u64);
     w64(buf, 48, ((size + 511) / 512) as u64);
+    // Tempos reais p/ ext2 (o resto fica em zero, como antes).
+    if let VfsNode::Ext2(eino) = node {
+        if let Ok(inode) = crate::ext2::stat_ino(eino) {
+            w64(buf, 64, inode.atime as u64);
+            w64(buf, 80, inode.mtime as u64);
+            w64(buf, 96, inode.ctime as u64);
+            w64(buf, 112, inode.ctime as u64);
+        }
+    }
     0
 }
 
@@ -3781,6 +3938,413 @@ fn make_absolute(path: &str, out: &mut [u8; 256]) -> usize {
         return 1;
     }
     n
+}
+
+// --- Item 32: symlink, utimensat, statfs, chown/nice/priority ---
+
+/// Resolve um caminho (absoluto, relativo ao cwd, ou relativo a um
+/// dirfd) p/ absoluto normalizado em `out`. Retorna o tamanho, ou 0
+/// se o dirfd for invalido ou nao suportado p/ relativo (dirfd do
+/// ext2: o inode nao guarda o nome — o chamador vira ENOSYS).
+fn resolve_at_path(dirfd: usize, path: &str, out: &mut [u8; 256]) -> usize {
+    if path.as_bytes().first() == Some(&b'/') || dirfd == AT_FDCWD {
+        return make_absolute(path, out);
+    }
+    let entry = match unsafe { process::fd_get(dirfd) } {
+        Some(e) => e,
+        None => return 0,
+    };
+    // Diretorio do tmpfs: base = caminho absoluto do no.
+    if entry.kind as usize == process::FD_TMPDIR {
+        let mut base = [0u8; 256];
+        let blen = crate::tmpfs::tmp_full_path(entry.sock as usize, &mut base);
+        if blen == 0 {
+            return 0;
+        }
+        let mut joined = [0u8; 256];
+        let mut n = 0usize;
+        joined[..blen].copy_from_slice(&base[..blen]);
+        n += blen;
+        if n == 0 || joined[n - 1] != b'/' {
+            joined[n] = b'/';
+            n += 1;
+        }
+        let b = path.as_bytes();
+        let take = core::cmp::min(b.len(), 255 - n);
+        joined[n..n + take].copy_from_slice(&b[..take]);
+        return normalize_path(&joined[..n + take], out);
+    }
+    0
+}
+
+/// symlink(target, linkpath) com o linkpath ja absoluto e
+/// normalizado. /home -> ext2, /tmp -> tmpfs, resto EROFS.
+fn do_symlink_abs(abs: &str, target: &str) -> u64 {
+    if abs == "/home" || abs.starts_with("/home/") {
+        if !crate::ext2::mounted() {
+            return errno(-2);
+        }
+        let (parent, name, nlen) = match crate::ext2::split_parent(abs) {
+            Ok(v) => v,
+            Err(e) => return errno(e as i64),
+        };
+        return match crate::ext2::symlink(parent, &name[..nlen], target.as_bytes()) {
+            Ok(_) => 0,
+            Err(e) => errno(e as i64),
+        };
+    }
+    if let Some(rel) = abs.strip_prefix("/tmp/") {
+        return match crate::tmpfs::tmp_symlink(rel.as_bytes(), target.as_bytes()) {
+            Ok(_) => 0,
+            Err(e) => errno(e),
+        };
+    }
+    errno(-30)
+}
+
+fn do_symlink(target_addr: usize, linkpath_addr: usize) -> u64 {
+    let target = match syscall::user_path_str(target_addr) {
+        Some(t) => t,
+        None => return errno(-14),
+    };
+    let link = match syscall::user_path_str(linkpath_addr) {
+        Some(p) => p,
+        None => return errno(-14),
+    };
+    let mut abs = [0u8; 256];
+    let n = make_absolute(link, &mut abs);
+    if n == 0 {
+        return errno(-2);
+    }
+    do_symlink_abs(core::str::from_utf8(&abs[..n]).unwrap_or(""), target)
+}
+
+fn do_symlinkat(target_addr: usize, newdirfd: usize, linkpath_addr: usize) -> u64 {
+    let target = match syscall::user_path_str(target_addr) {
+        Some(t) => t,
+        None => return errno(-14),
+    };
+    let link = match syscall::user_path_str(linkpath_addr) {
+        Some(p) => p,
+        None => return errno(-14),
+    };
+    let mut abs = [0u8; 256];
+    let n = resolve_at_path(newdirfd, link, &mut abs);
+    if n == 0 {
+        return errno(-38); // dirfd ext2 relativo: sem suporte
+    }
+    do_symlink_abs(core::str::from_utf8(&abs[..n]).unwrap_or(""), target)
+}
+
+/// Resolve (atime, mtime) a aplicar a partir de timespec[2] ja lido.
+/// UTIME_NOW = 1073741823, UTIME_OMIT = 1073741822.
+fn utimens_resolve(
+    cur_atime: u32,
+    cur_mtime: u32,
+    at_sec: i64,
+    at_nsec: i64,
+    mt_sec: i64,
+    mt_nsec: i64,
+    now: u32,
+) -> (u32, u32) {
+    let atime = if at_nsec == 1073741822 {
+        cur_atime
+    } else if at_nsec == 1073741823 {
+        now
+    } else {
+        at_sec as u32
+    };
+    let mtime = if mt_nsec == 1073741822 {
+        cur_mtime
+    } else if mt_nsec == 1073741823 {
+        now
+    } else {
+        mt_sec as u32
+    };
+    (atime, mtime)
+}
+
+/// Nucleo do utimensat/utime/futimens: `times` = None poe agora nos
+/// dois campos; Some((at_sec, at_nsec, mt_sec, mt_nsec)) aplica
+/// UTIME_NOW/OMIT. `path_addr` = 0 e futimens (o fd e o alvo).
+fn utimensat_core(
+    dirfd: usize,
+    path_addr: usize,
+    times: Option<(i64, i64, i64, i64)>,
+    flags: usize,
+) -> u64 {
+    let now = (crate::drivers::pit::now_ns() / 1_000_000_000) as u32;
+    let follow = flags & 0x100 == 0; // AT_SYMLINK_NOFOLLOW
+    // futimens: o fd e o alvo.
+    if path_addr == 0 {
+        let entry = match unsafe { process::fd_get(dirfd) } {
+            Some(e) => e,
+            None => return errno(-9),
+        };
+        return match entry.kind as usize {
+            k if k == process::FD_EXT2 => {
+                let ino = entry.sock as u32;
+                let (ca, cm) = match crate::ext2::stat_ino(ino) {
+                    Ok(i) => (i.atime, i.mtime),
+                    Err(e) => return errno(e as i64),
+                };
+                let (at, mt) = match times {
+                    None => (now, now),
+                    Some((a, an, m, mn)) => utimens_resolve(ca, cm, a, an, m, mn, now),
+                };
+                match crate::ext2::set_times(ino, at, mt) {
+                    Ok(()) => 0,
+                    Err(e) => errno(e as i64),
+                }
+            }
+            k if k == process::FD_TMP || k == process::FD_TMPDIR => {
+                let idx = entry.sock as usize;
+                let (ca, cm) = match crate::tmpfs::tmp_node_info(idx) {
+                    Some((_, _, _, _, a, m)) => (a, m),
+                    None => return errno(-9),
+                };
+                let (at, mt) = match times {
+                    None => (now, now),
+                    Some((a, an, m, mn)) => utimens_resolve(ca, cm, a, an, m, mn, now),
+                };
+                if crate::tmpfs::tmp_set_times(idx, at, mt) {
+                    0
+                } else {
+                    errno(-9)
+                }
+            }
+            _ => errno(-22),
+        };
+    }
+    let path = match syscall::user_path_str(path_addr) {
+        Some(p) => p,
+        None => return errno(-14),
+    };
+    let mut abs = [0u8; 256];
+    let n = resolve_at_path(dirfd, path, &mut abs);
+    if n == 0 {
+        return errno(-38);
+    }
+    let abs = core::str::from_utf8(&abs[..n]).unwrap_or("");
+    if abs == "/home" || abs.starts_with("/home/") {
+        if !crate::ext2::mounted() {
+            return errno(-2);
+        }
+        let r = if follow {
+            crate::ext2::lookup_path(abs)
+        } else {
+            crate::ext2::lookup_path_nofollow(abs)
+        };
+        let ino = match r {
+            Ok(i) => i,
+            Err(e) => return errno(e as i64),
+        };
+        let (ca, cm) = match crate::ext2::stat_ino(ino) {
+            Ok(i) => (i.atime, i.mtime),
+            Err(e) => return errno(e as i64),
+        };
+        let (at, mt) = match times {
+            None => (now, now),
+            Some((a, an, m, mn)) => utimens_resolve(ca, cm, a, an, m, mn, now),
+        };
+        return match crate::ext2::set_times(ino, at, mt) {
+            Ok(()) => 0,
+            Err(e) => errno(e as i64),
+        };
+    }
+    if abs == "/tmp" {
+        return 0; // a raiz do tmpfs nao guarda tempos
+    }
+    if let Some(rel) = abs.strip_prefix("/tmp/") {
+        let idx = if follow {
+            crate::tmpfs::tmp_lookup(rel.as_bytes(), false)
+        } else {
+            crate::tmpfs::tmp_lookup_nofollow(rel.as_bytes(), false)
+        };
+        let idx = match idx {
+            Some(usize::MAX) => return 0,
+            Some(i) => i,
+            None => return errno(-2),
+        };
+        let (ca, cm) = match crate::tmpfs::tmp_node_info(idx) {
+            Some((_, _, _, _, a, m)) => (a, m),
+            None => return errno(-9),
+        };
+        let (at, mt) = match times {
+            None => (now, now),
+            Some((a, an, m, mn)) => utimens_resolve(ca, cm, a, an, m, mn, now),
+        };
+        return if crate::tmpfs::tmp_set_times(idx, at, mt) {
+            0
+        } else {
+            errno(-9)
+        };
+    }
+    // initramfs: somente-leitura.
+    match resolve_path(abs, follow) {
+        VfsNode::NotFound => errno(-2),
+        _ => errno(-30),
+    }
+}
+
+fn do_utimensat(dirfd: usize, path_addr: usize, times_addr: usize, flags: usize) -> u64 {
+    let times = if times_addr == 0 {
+        None
+    } else {
+        if !syscall::user_range_ok(times_addr, 32) {
+            return errno(-14);
+        }
+        unsafe {
+            Some((
+                *(times_addr as *const i64),
+                *((times_addr + 8) as *const i64),
+                *((times_addr + 16) as *const i64),
+                *((times_addr + 24) as *const i64),
+            ))
+        }
+    };
+    utimensat_core(dirfd, path_addr, times, flags)
+}
+
+fn do_utime(path_addr: usize, times_addr: usize) -> u64 {
+    let times = if times_addr == 0 {
+        None
+    } else {
+        if !syscall::user_range_ok(times_addr, 16) {
+            return errno(-14);
+        }
+        unsafe {
+            Some((
+                *(times_addr as *const i64),
+                0,
+                *((times_addr + 8) as *const i64),
+                0,
+            ))
+        }
+    };
+    utimensat_core(AT_FDCWD, path_addr, times, 0)
+}
+
+/// Escreve struct statfs (120 bytes) em `buf`.
+fn write_statfs(
+    buf: usize,
+    ftype: i64,
+    bsize: i64,
+    blocks: u64,
+    bfree: u64,
+    bavail: u64,
+    files: u64,
+    ffree: u64,
+    namelen: i64,
+    frsize: i64,
+    flags: i64,
+) -> u64 {
+    if !syscall::user_range_ok(buf, 120) {
+        return errno(-14);
+    }
+    for i in 0..120 {
+        w8(buf, i, 0);
+    }
+    w64(buf, 0, ftype as u64);
+    w64(buf, 8, bsize as u64);
+    w64(buf, 16, blocks);
+    w64(buf, 24, bfree);
+    w64(buf, 32, bavail);
+    w64(buf, 40, files);
+    w64(buf, 48, ffree);
+    // f_fsid @56 (2 ints): fica zero.
+    w64(buf, 64, namelen as u64);
+    w64(buf, 72, frsize as u64);
+    w64(buf, 80, flags as u64);
+    0
+}
+
+fn do_statfs_path(path: &str, buf: usize) -> u64 {
+    // /home: ext2 (f_type 0xEF53).
+    if path == "/home" || path.starts_with("/home/") {
+        if !crate::ext2::mounted() {
+            return errno(-2);
+        }
+        let bs = crate::ext2::block_size() as i64;
+        return write_statfs(
+            buf,
+            0xEF53,
+            bs,
+            crate::ext2::total_blocks() as u64,
+            crate::ext2::free_blocks() as u64,
+            crate::ext2::free_blocks() as u64,
+            crate::ext2::total_inodes() as u64,
+            crate::ext2::free_inodes() as u64,
+            255,
+            bs,
+            0,
+        );
+    }
+    // /tmp: tmpfs (f_type 0x01021994).
+    if path == "/tmp" || path.starts_with("/tmp/") {
+        let (nodes, used) = crate::tmpfs::tmp_stats();
+        let total = crate::tmpfs::TMP_MAX_TOTAL as u64;
+        let bsize = 4096u64;
+        return write_statfs(
+            buf,
+            0x01021994,
+            bsize as i64,
+            total / bsize,
+            (total - used as u64) / bsize,
+            (total - used as u64) / bsize,
+            crate::tmpfs::TMP_MAX_NODES as u64,
+            (crate::tmpfs::TMP_MAX_NODES - nodes) as u64,
+            crate::tmpfs::TMP_MAX_NAME as i64,
+            bsize as i64,
+            0,
+        );
+    }
+    // /proc: PROC_SUPER_MAGIC 0x9fa0.
+    if path == "/proc" || path.starts_with("/proc/") {
+        return write_statfs(buf, 0x9fa0, 4096, 0, 0, 0, 0, 0, 255, 4096, 1);
+    }
+    // /sys: SYSFS_MAGIC 0x62656572.
+    if path == "/sys" || path.starts_with("/sys/") {
+        return write_statfs(buf, 0x62656572, 4096, 0, 0, 0, 0, 0, 255, 4096, 1);
+    }
+    // /dev: devtmpfs (tmpfs) — sem blocos.
+    if path == "/dev" || path.starts_with("/dev/") {
+        return write_statfs(buf, 0x01021994, 4096, 0, 0, 0, 0, 0, 255, 4096, 1);
+    }
+    // Resto: initramfs (ramfs, somente-leitura).
+    match resolve_path(path, true) {
+        VfsNode::NotFound => errno(-2),
+        _ => {
+            let mut bytes = 0usize;
+            for f in initramfs::FILES.iter() {
+                bytes += f.data.len();
+            }
+            let blocks = ((bytes + 4095) / 4096) as u64;
+            let n = (initramfs::FILES.len() + initramfs::LINKS.len()) as u64;
+            write_statfs(buf, 0x858458f6, 4096, blocks, 0, 0, n, 0, 255, 4096, 1)
+        }
+    }
+}
+
+fn do_statfs(path_addr: usize, buf: usize) -> u64 {
+    let path = match syscall::user_path_str(path_addr) {
+        Some(p) => p,
+        None => return errno(-14),
+    };
+    do_statfs_path(path, buf)
+}
+
+fn do_fstatfs(fd: usize, buf: usize) -> u64 {
+    let entry = match unsafe { process::fd_get(fd) } {
+        Some(e) => e,
+        None => return errno(-9),
+    };
+    match entry.kind as usize {
+        k if k == process::FD_EXT2 => do_statfs_path("/home", buf),
+        k if k == process::FD_TMP || k == process::FD_TMPDIR => do_statfs_path("/tmp", buf),
+        k if k == process::FD_DIR => do_statfs_path(dir_path(entry.sock as u8), buf),
+        _ => do_statfs_path("/", buf),
+    }
 }
 
 // --- dispatcher Linux ---
@@ -4065,6 +4629,50 @@ fn do_sendmsg(fd: usize, msg: usize) -> u64 {
 /// 89 o libdrm falhava com -ENOSYS no `drmGetDevice2` (o
 /// `get_subsystem_type` faz readlink de .../device/subsystem).
 fn do_readlink(path: &str, buf: usize, bufsize: usize) -> u64 {
+    // /tmp (tmpfs, item 32): link no tmpfs.
+    if path == "/tmp" || path.starts_with("/tmp/") {
+        let rel = path.strip_prefix("/tmp/").unwrap_or("");
+        if rel.is_empty() {
+            return errno(-22);
+        }
+        let idx = match crate::tmpfs::tmp_lookup_nofollow(rel.as_bytes(), false) {
+            Some(usize::MAX) => return errno(-22),
+            Some(idx) => idx,
+            None => return errno(-2),
+        };
+        let mut t = [0u8; 4096];
+        let n = crate::tmpfs::tmp_readlink(idx, &mut t);
+        if n == 0 {
+            return errno(-22); // nao e um link
+        }
+        if !syscall::user_range_ok(buf, bufsize) {
+            return errno(-14);
+        }
+        let take = core::cmp::min(n, bufsize);
+        w_bytes(buf, 0, &t[..take]);
+        return take as u64;
+    }
+    // /home (ext2, item 32): link no ext2.
+    if path == "/home" || path.starts_with("/home/") {
+        if !crate::ext2::mounted() {
+            return errno(-2);
+        }
+        let ino = match crate::ext2::lookup_path_nofollow(path) {
+            Ok(i) => i,
+            Err(e) => return errno(e as i64),
+        };
+        let mut t = [0u8; 4096];
+        let n = match crate::ext2::readlink(ino, &mut t) {
+            Ok(n) => n,
+            Err(e) => return errno(e as i64),
+        };
+        if !syscall::user_range_ok(buf, bufsize) {
+            return errno(-14);
+        }
+        let take = core::cmp::min(n, bufsize);
+        w_bytes(buf, 0, &t[..take]);
+        return take as u64;
+    }
     let node = resolve_path(path, false);
     let target: &[u8] = match node {
         VfsNode::Link(i) => initramfs::LINKS[i].1.as_bytes(),
@@ -4567,8 +5175,8 @@ pub fn linux_syscall_dispatch(
                         if let Ok(s) = core::str::from_utf8(&norm[..nlen]) {
                             if s == "/tmp" || s.starts_with("/tmp/") {
                                 let rel = s.strip_prefix("/tmp/").unwrap_or("");
-                                return match stat_tmp_info(rel) {
-                                    Some((_, mode, is_dir, _)) => {
+                                return match stat_tmp_info(rel, a4 & AT_SYMLINK_NOFOLLOW == 0) {
+                                    Some((_, mode, is_dir, _, _, _)) => {
                                         if a2 & 2 != 0 {
                                             0
                                         } else if a2 & 1 != 0 {
@@ -5328,7 +5936,7 @@ pub fn linux_syscall_dispatch(
                                         Some(usize::MAX) => {}
                                         Some(idx) => {
                                             let is_dir = crate::tmpfs::tmp_node_info(idx)
-                                                .map(|(_, _, d, _)| d)
+                                                .map(|(_, _, d, _, _, _)| d)
                                                 .unwrap_or(false);
                                             if !is_dir {
                                                 return errno(-20); // ENOTDIR
@@ -5927,6 +6535,7 @@ pub fn linux_syscall_dispatch(
         232 => crate::epoll::epoll_wait(a1 as usize, a2 as usize, a3 as usize, a4 as usize) as u64, // epoll_wait
         233 => crate::epoll::epoll_ctl(a1 as usize, a2 as usize, a3 as usize, a4 as usize) as u64, // epoll_ctl
         291 => crate::epoll::epoll_create() as u64, // epoll_create1
+        280 => do_utimensat(a1, a2, a3, a4), // utimensat(dirfd, path, times, flags) — `touch -d`, `cp -p` (item 32)
         281 => crate::epoll::epoll_wait(a1 as usize, a2 as usize, a3 as usize, a4 as usize) as u64, // epoll_pwait (sem sigmask)
         292 => syscall::do_dup2(a1, a2) as u64, // dup3 (flags em a3 ignoradas: sem CLOEXEC)
         293 => syscall::do_pipe(a1) as u64, // pipe2 (flags em a2 ignoradas)
@@ -5968,6 +6577,7 @@ pub fn linux_syscall_dispatch(
                 None => errno(-14),
             }
         }
+        266 => do_symlinkat(a1, a2, a3),
         269 => {
             // faccessat(dirfd, path, mode, flags).
             let path = match syscall::user_path_str(a2) {
@@ -6304,6 +6914,11 @@ pub fn linux_syscall_dispatch(
             // sucesso. Arquivo do initramfs: no-op (somente-leitura).
             0
         }
+        // chown/fchown/lchown: usuario unico (root) — no-op de
+        // sucesso, como os setuid/setgid (item 32).
+        92 => 0,
+        93 => 0,
+        94 => 0,
         268 => {
             // fchmodat(dirfd, path, mode). Como o chmod, p/ /tmp/.
             // Caminho relativo: resolve contra o dirfd (como o
@@ -6438,7 +7053,7 @@ pub fn linux_syscall_dispatch(
                     Some(usize::MAX) => errno(-21), // EISDIR: /tmp
                     Some(idx) => {
                         if crate::tmpfs::tmp_node_info(idx)
-                            .map(|(_, _, d, _)| d)
+                            .map(|(_, _, d, _, _, _)| d)
                             .unwrap_or(false)
                         {
                             errno(-21) // EISDIR
@@ -6637,6 +7252,7 @@ pub fn linux_syscall_dispatch(
             }
             errno(-30)
         }
+        88 => do_symlink(a1, a2),
         263 => {
             // unlinkat(dirfd, path, flags). AT_REMOVEDIR=0x200 -> rmdir.
             // /tmp/ (tmpfs) e /home/ (ext2) sao gravaveis.
@@ -7078,6 +7694,12 @@ pub fn linux_syscall_dispatch(
             }
             0
         }
+        132 => do_utime(a1, a2), // utime(path, utimbuf*)
+        134 => 0, // nice(inc): sem prioridade no escalonador (item 32)
+        137 => do_statfs(a1, a2), // statfs(path, buf) — `df` (item 32)
+        138 => do_fstatfs(a1, a2), // fstatfs(fd, buf)
+        140 => 20, // getpriority: nice padrao (sem escalonador de prioridade)
+        141 => 0, // setpriority: aceito sem efeito
         142 => {
             // sched_setparam(pid, param): aceito (sem efeito — 1 CPU,
             // round-robin). pid=0 = o chamador; outro pid tem que existir.
