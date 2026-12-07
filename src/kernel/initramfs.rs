@@ -1781,6 +1781,11 @@ pub static FILES: &[InitFile] = &[
         data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/toolstest.elf")),
     },
     InitFile {
+        path: "/bin/sptest",
+        // Diagnostico do socketpair + fork + daemon (item 32, tmux).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/sptest")),
+    },
+    InitFile {
         path: "/bin/evtest",
         // Diagnostico do event_reinit do libevent (item 32, tmux).
         data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/evtest")),
