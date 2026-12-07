@@ -2549,6 +2549,11 @@ pub static LINKS: &[(&str, &str)] = &[
     ("/bin/logger", "/bin/busybox"),
     ("/bin/syslogd", "/bin/busybox"),
     ("/bin/klogd", "/bin/busybox"),
+    // killall/pidof: o `killall -HUP syslogd` descarrega o buffer
+    // do syslogd (o logintest e o harness usam); sem o link o
+    // applet existe no BusyBox mas o shell nao o encontra.
+    ("/bin/killall", "/bin/busybox"),
+    ("/bin/pidof", "/bin/busybox"),
     ("/bin/which", "/bin/busybox"),
     ("/bin/xargs", "/bin/busybox"),
     ("/bin/sed", "/bin/busybox"),
