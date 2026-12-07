@@ -153,6 +153,8 @@ enum VfsNode {
     File(usize),
     Dir(u8), // 0=/, 1=/bin, 2=/dev, 3=/proc, 4=/etc, 5=/usr, 6=/usr/share, 7=/usr/share/X11, 8=/usr/share/X11/xkb, 9..14=xkb/{compat,geometry,keycodes,rules,symbols,types}, 15=/usr/share/fonts, 16=/usr/share/fonts/X11, 17=.../misc, 18=/tmp, 19=/dev/dri
     DevNull,
+    DevUrandom,
+    DevRandom,
     DevFb0,
     /// /dev/tty0: terminal virtual. O Xfbdev abre p/ VT switching;
     /// ioctls VT_* sao no-op de sucesso (so ha um VT, o nosso).
@@ -628,6 +630,8 @@ fn resolve_path(path: &str, follow: bool) -> VfsNode {
         "/sys/dev/char/226:128/device/subsystem_device" => VfsNode::SysFile(4),
         "/sys/dev/char/226:128/device/revision" => VfsNode::SysFile(5),
         "/dev/null" => VfsNode::DevNull,
+        "/dev/urandom" => VfsNode::DevUrandom,
+        "/dev/random" => VfsNode::DevRandom,
         "/dev/fb0" => VfsNode::DevFb0,
         "/dev/vda" => VfsNode::DevBlk,
         "/dev/dsp" => VfsNode::DevSnd,
@@ -690,6 +694,8 @@ fn node_abs_path(node: VfsNode, out: &mut [u8; 256]) -> usize {
         VfsNode::File(i) => initramfs::FILES[i].path,
         VfsNode::Dir(d) => dir_path(d),
         VfsNode::DevNull => "/dev/null",
+        VfsNode::DevUrandom => "/dev/urandom",
+        VfsNode::DevRandom => "/dev/random",
         VfsNode::DevFb0 => "/dev/fb0",
         VfsNode::DevBlk => "/dev/vda",
         VfsNode::DevSnd => "/dev/dsp",
@@ -852,6 +858,14 @@ fn dir_entries(
             names[n] = "dsp";
             types[n] = DT_CHR;
             inos[n] = 303;
+            n += 1;
+            names[n] = "urandom";
+            types[n] = DT_CHR;
+            inos[n] = 309;
+            n += 1;
+            names[n] = "random";
+            types[n] = DT_CHR;
+            inos[n] = 310;
             n += 1;
             // devtmpfs (Fase 6 item 29): usbhid/usbblk so aparecem
             // com o dispositivo conectado (mesma regra do resolve).
@@ -1173,6 +1187,8 @@ fn stat_path(path: &str, buf: usize, follow: bool) -> u64 {
         }
         VfsNode::Dir(d) => write_stat(buf, 4096, 0o040755, true, 100 + d as u64),
         VfsNode::DevNull => write_stat_rdev(buf, 0, 0o020666, 300, 0x0103),
+        VfsNode::DevUrandom => write_stat_rdev(buf, 0, 0o020666, 309, 0x0109),
+        VfsNode::DevRandom => write_stat_rdev(buf, 0, 0o020666, 310, 0x0108),
         VfsNode::DevFb0 => write_stat_rdev(buf, 0, 0o020600, 301, 0),
         VfsNode::DevBlk => write_stat_rdev(
             buf,
@@ -1478,6 +1494,7 @@ fn stat_fd(fd: usize, buf: usize) -> u64 {
             }
         }
         k if k == process::FD_NULL => write_stat_rdev(buf, 0, 0o020666, 300, 0x0103),
+        k if k == process::FD_URANDOM => write_stat_rdev(buf, 0, 0o020666, 309, 0x0109),
         k if k == process::FD_EVENTFD
             || k == process::FD_TIMERFD
             || k == process::FD_SIGNALFD
@@ -1767,6 +1784,12 @@ fn open_node(node: VfsNode, flags: usize) -> u64 {
             Some(fd) => fd as u64,
             None => errno(-24),
         },
+        VfsNode::DevUrandom | VfsNode::DevRandom => {
+            match unsafe { process::fd_alloc(process::FD_URANDOM as u8, 0) } {
+                Some(fd) => fd as u64,
+                None => errno(-24),
+            }
+        }
         VfsNode::DevTty0 => match unsafe { process::fd_alloc(process::FD_TTY as u8, 0) } {
             Some(fd) => fd as u64,
             None => errno(-24),
@@ -3629,21 +3652,8 @@ fn do_getrandom(buf: usize, len: usize) -> u64 {
     if len > 4096 || !syscall::user_range_ok(buf, len) {
         return errno(-14);
     }
-    unsafe {
-        if RNG_STATE == 0 {
-            RNG_STATE = 0x9E3779B97F4A7C15;
-        }
-        for i in 0..len {
-            // xorshift64*.
-            let mut x = RNG_STATE;
-            x ^= x >> 12;
-            x ^= x << 25;
-            x ^= x >> 27;
-            RNG_STATE = x;
-            let byte = (x.wrapping_mul(0x2545F4914F6CDD1D) >> 56) as u8;
-            *((buf + i) as *mut u8) = byte;
-        }
-    }
+    let dst = unsafe { core::slice::from_raw_parts_mut(buf as *mut u8, len) };
+    syscall::fill_random(dst);
     len as u64
 }
 
@@ -3743,6 +3753,8 @@ fn do_statx(dirfd: usize, path_addr: usize, flags: usize, buf: usize) -> u64 {
         }
         VfsNode::Dir(d) => (4096, 0o040755, 100 + d as u64, true),
         VfsNode::DevNull => (0, 0o020666, 300, false),
+        VfsNode::DevUrandom => (0, 0o020666, 309, false),
+        VfsNode::DevRandom => (0, 0o020666, 310, false),
         VfsNode::DevFb0 => (0, 0o020600, 301, false),
         VfsNode::DevBlk => (
             crate::block::capacity_bytes() as usize,
@@ -5313,6 +5325,7 @@ pub fn linux_syscall_dispatch(
                 | VfsNode::DevPts(_) | VfsNode::DevDri | VfsNode::DevDriRender | VfsNode::DevBlk
                 | VfsNode::DevUsbBlk
                 | VfsNode::DevSnd | VfsNode::DevUsb
+                | VfsNode::DevUrandom | VfsNode::DevRandom
                 | VfsNode::ProcSelfExe | VfsNode::SysFile(_)
                 | VfsNode::ProcFile(_) | VfsNode::ProcPid(..) | VfsNode::ProcPidFd(..)
                 | VfsNode::ProcSelf | VfsNode::SysDynDir(..) | VfsNode::SysDynFile(_) => {
@@ -5322,7 +5335,8 @@ pub fn linux_syscall_dispatch(
                             VfsNode::DevNull | VfsNode::DevFb0 | VfsNode::DevTty0
                             | VfsNode::DevDri | VfsNode::DevDriRender | VfsNode::DevBlk
                             | VfsNode::DevUsbBlk
-                            | VfsNode::DevSnd | VfsNode::DevUsb => 0,
+                            | VfsNode::DevSnd | VfsNode::DevUsb
+                            | VfsNode::DevUrandom | VfsNode::DevRandom => 0,
                             _ => errno(-30),
                         }
                     } else if a2 & 1 != 0 {
@@ -5902,7 +5916,7 @@ pub fn linux_syscall_dispatch(
                 errno(-9)
             }
         }
-        53 => syscall::do_socketpair(a1) as u64,
+        53 => syscall::do_socketpair(a1, a2, a3, a4) as u64,
         54 => 0, // setsockopt
         55 => 0, // getsockopt
         56 => {
@@ -5981,6 +5995,7 @@ pub fn linux_syscall_dispatch(
                         k if k == process::FD_SOCKET => 2,
                         k if k == process::FD_MEMPOOL => 2,
                         k if k == process::FD_NULL => 2,
+                        k if k == process::FD_URANDOM => 2,
                         _ => 0,
                     };
                     if entry.spare & process::FD_NONBLOCK != 0 {
@@ -7102,7 +7117,8 @@ pub fn linux_syscall_dispatch(
                     || k == process::FD_MEMPOOL
                     || k == process::FD_FILE
                     || k == process::FD_SYS
-                    || k == process::FD_NULL => 0,
+                    || k == process::FD_NULL
+                    || k == process::FD_URANDOM => 0,
                 _ => errno(-22),
             }
         }
@@ -7122,7 +7138,8 @@ pub fn linux_syscall_dispatch(
                     || k == process::FD_MEMPOOL
                     || k == process::FD_FILE
                     || k == process::FD_SYS
-                    || k == process::FD_NULL => 0,
+                    || k == process::FD_NULL
+                    || k == process::FD_URANDOM => 0,
                 _ => errno(-22),
             }
         }

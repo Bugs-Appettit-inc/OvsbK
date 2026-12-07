@@ -124,6 +124,9 @@ pub const FD_PROC: usize = 29;
 /// `sock` = id do arquivo (area/filekind/a — ver sysfs::SYS_ID_*).
 /// Mesmo modelo do FD_PROC: gerado a cada read.
 pub const FD_SYSDYN: usize = 30;
+/// /dev/urandom e /dev/random (item 32, o git precisa de bytes
+/// aleatorios p/ os nomes dos arquivos temporarios).
+pub const FD_URANDOM: usize = 31;
 
 /// Uma entrada da tabela de FDs (8 bytes).
 /// `kind` = tipo (FD_FB0, FD_SOCKET, ...); `sock` = indice do objeto
