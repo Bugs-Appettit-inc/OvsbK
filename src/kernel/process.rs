@@ -1102,6 +1102,30 @@ pub unsafe fn fd_dup(fd: usize) -> Option<usize> {
     Some(new_fd)
 }
 
+/// Instala uma copia de `entry` (vinda por SCM_RIGHTS) na tabela do
+/// processo atual, devolvendo o novo fd. Espelha o fd_dup (refs de
+/// socket/pty/tmpfs/inet). Usado pelo recvmsg do peer (item 32).
+pub unsafe fn fd_install(entry: FdEntry) -> Option<usize> {
+    let new_fd = fd_alloc(entry.kind, entry.sock)?;
+    let pcb = current_pcb();
+    if pcb.is_null() {
+        return None;
+    }
+    (*pcb).fds[new_fd].off = entry.off;
+    (*pcb).fds[new_fd].spare = entry.spare;
+    let k = entry.kind as usize;
+    if k == FD_SOCKET || k == FD_PTY_MASTER || k == FD_PTY_SLAVE {
+        crate::socket::add_ref(entry.sock as usize);
+    }
+    if k == FD_TMP {
+        crate::tmpfs::tmp_open_ref(entry.sock as usize);
+    }
+    if k == FD_INET {
+        crate::net::sock_add_ref(entry.sock as usize);
+    }
+    Some(new_fd)
+}
+
 /// Duplica um fd para o menor fd livre >= `min` (fcntl F_DUPFD).
 pub unsafe fn fd_dup_min(fd: usize, min: usize) -> Option<usize> {
     let pcb = current_pcb();

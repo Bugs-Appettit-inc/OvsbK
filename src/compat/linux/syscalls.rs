@@ -4497,8 +4497,8 @@ pub fn dump_syscall_ring() {
 /// Argumentos: (num, rdi, rsi, rdx, r10, r8, r9). Retorno: 0..=2^63-1
 /// em sucesso, ou -errno (como u64) em erro.
 /// recvmsg/sendmsg (46/47): o libxtrans do X usa recvmsg p/ ler os
-/// clientes (ele precisa de ancillary data p/ SCM_RIGHTS; aqui nao ha
-/// dados ancilares — msg_controllen=0). Sem isso o servidor recebia
+/// clientes; o tmux passa fds por SCM_RIGHTS (item 32: o identify do
+/// cliente manda stdin/stdout p/ o servidor). Sem isso o servidor recebia
 /// -ENOSYS no ReadRequestFromClient, fechava o cliente e o XOpenDisplay
 /// falhava ("Failed to open the display", 2026-12-04). Le/escreve
 /// DIRETO nos iovecs do usuario — NUNCA um buffer temporario grande na
@@ -4638,10 +4638,57 @@ fn do_recvmsg(fd: usize, msg: usize) -> u64 {
         total += got;
         off_in_iov += got;
     }
-    // Sem endereco de origem (socket conectado) e sem ancillary data.
+    // Sem endereco de origem (socket conectado).
     w32(msg, 8, 0); // msg_namelen = 0
-    w64(msg, 40, 0); // msg_controllen = 0
-    w32(msg, 48, 0); // msg_flags = 0
+    // SCM_RIGHTS (item 32, tmux): fds enfileirados pelo sendmsg do
+    // peer sao entregues aqui, em ordem FIFO, no buffer de controle
+    // (cmsghdr SOL_SOCKET/SCM_RIGHTS + os numeros dos fds novos).
+    // Sem buffer de controle, os fds sao descartados (como no Linux).
+    let mut msg_flags: u32 = 0;
+    let control = r64(msg, 32) as usize;
+    let controllen = r64(msg, 40) as usize;
+    let is_sock =
+        matches!(unsafe { process::fd_get(fd) }, Some(e) if e.kind as usize == process::FD_SOCKET);
+    if is_sock {
+        let mut pending: [process::FdEntry; 4] = [process::FdEntry {
+            kind: 0,
+            sock: 0,
+            spare: 0,
+            off: 0,
+        }; 4];
+        let n = crate::socket::dequeue_fds(sock, &mut pending);
+        if n > 0 {
+            if control == 0 || controllen < 20 {
+                // Nao cabe nem 1 fd: descarta todos.
+                msg_flags |= 0x8; // MSG_CTRUNC
+                w64(msg, 40, 0);
+            } else {
+                let cap = ((controllen - 16) / 4).min(n);
+                let mut installed = 0usize;
+                for i in 0..cap {
+                    match unsafe { process::fd_install(pending[i]) } {
+                        Some(nfd) => {
+                            w32(control, 16 + i * 4, nfd as u32);
+                            installed += 1;
+                        }
+                        None => break, // tabela de fds cheia
+                    }
+                }
+                w64(control, 0, (16 + 4 * installed) as u64); // cmsg_len
+                w32(control, 8, 1); // cmsg_level = SOL_SOCKET
+                w32(control, 12, 1); // cmsg_type = SCM_RIGHTS
+                w64(msg, 40, (16 + 4 * installed) as u64); // msg_controllen
+                if installed < n {
+                    msg_flags |= 0x8; // MSG_CTRUNC: sobraram fds
+                }
+            }
+        } else {
+            w64(msg, 40, 0);
+        }
+    } else {
+        w64(msg, 40, 0);
+    }
+    w32(msg, 48, msg_flags);
     total as u64
 }
 
@@ -4734,6 +4781,61 @@ fn do_sendmsg(fd: usize, msg: usize) -> u64 {
         total += n as usize;
         if (n as usize) < len {
             break; // parcial: nao tenta os proximos iovecs
+        }
+    }
+    // SCM_RIGHTS (item 32, tmux): o cliente passa stdin/stdout p/ o
+    // servidor no identify. Le os fds do cmsghdr (SOL_SOCKET /
+    // SCM_RIGHTS) e enfileira copias no endpoint peer — a entrega e
+    // no recvmsg do peer, em ordem, junto com os dados.
+    let control = r64(msg, 32) as usize;
+    let controllen = r64(msg, 40) as usize;
+    if control != 0 && controllen >= 16 && syscall::user_range_ok(control, controllen) {
+        let mut parsed: [process::FdEntry; 8] = [process::FdEntry {
+            kind: 0,
+            sock: 0,
+            spare: 0,
+            off: 0,
+        }; 8];
+        let mut nparsed = 0usize;
+        let mut off = 0usize;
+        while off + 16 <= controllen {
+            let clen = r64(control + off, 0) as usize;
+            let level = r32(control + off, 8) as i32;
+            let ctype = r32(control + off, 12) as i32;
+            if clen < 16 {
+                break;
+            }
+            let aligned = (clen + 7) & !7;
+            if level == 1 && ctype == 1 {
+                let nfd = (clen - 16) / 4;
+                for i in 0..nfd {
+                    if nparsed >= 8 {
+                        break;
+                    }
+                    let fdnum = r32(control + off, 16 + i * 4) as usize;
+                    if let Some(e) = unsafe { process::fd_get(fdnum) } {
+                        if (e.kind as usize) != process::FD_NONE {
+                            parsed[nparsed] = e;
+                            nparsed += 1;
+                        }
+                    }
+                }
+            }
+            if aligned == 0 {
+                break;
+            }
+            off += aligned;
+        }
+        if nparsed > 0 {
+            if let Some(e) = unsafe { process::fd_get(fd) } {
+                if e.kind as usize == process::FD_SOCKET {
+                    if let Some(peer) = crate::socket::peer_of(e.sock as usize) {
+                        if !crate::socket::enqueue_fds(peer, &parsed[..nparsed]) {
+                            return errno(-11); // EAGAIN: fila de fds cheia
+                        }
+                    }
+                }
+            }
         }
     }
     total as u64
