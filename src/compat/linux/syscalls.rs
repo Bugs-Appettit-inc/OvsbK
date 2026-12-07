@@ -3885,6 +3885,11 @@ fn resolve_proc_tail(pid: usize, f: &str) -> Option<VfsNode> {
         }
         return Some(VfsNode::ProcPidFd(pid as u16, fd as u8));
     }
+    // /proc/<pid>/mounts: a tabela e a mesma da raiz do /proc
+    // (o `df` le /proc/self/mounts — item 32).
+    if f == "mounts" {
+        return Some(VfsNode::ProcFile(procfs::PF_MOUNTS));
+    }
     let kind = match f {
         "stat" => procfs::PP_STAT,
         "status" => procfs::PP_STATUS,
@@ -4003,9 +4008,16 @@ fn do_symlink_abs(abs: &str, target: &str) -> u64 {
 }
 
 fn do_symlink(target_addr: usize, linkpath_addr: usize) -> u64 {
-    let target = match syscall::user_path_str(target_addr) {
-        Some(t) => t,
+    // user_path_owned no alvo: user_path_str tem UM buffer estatico
+    // e a 2a chamada sobrescreveria o alvo (bug real: o link
+    // apontava p/ o proprio caminho).
+    let (target_owned, target_len) = match user_path_owned(target_addr) {
+        Some(v) => v,
         None => return errno(-14),
+    };
+    let target = match core::str::from_utf8(&target_owned[..target_len]) {
+        Ok(t) => t,
+        Err(_) => return errno(-14),
     };
     let link = match syscall::user_path_str(linkpath_addr) {
         Some(p) => p,
@@ -4020,9 +4032,15 @@ fn do_symlink(target_addr: usize, linkpath_addr: usize) -> u64 {
 }
 
 fn do_symlinkat(target_addr: usize, newdirfd: usize, linkpath_addr: usize) -> u64 {
-    let target = match syscall::user_path_str(target_addr) {
-        Some(t) => t,
+    // user_path_owned no alvo (mesmo motivo do do_symlink: o buffer
+    // estatico do user_path_str seria sobrescrito pela 2a chamada).
+    let (target_owned, target_len) = match user_path_owned(target_addr) {
+        Some(v) => v,
         None => return errno(-14),
+    };
+    let target = match core::str::from_utf8(&target_owned[..target_len]) {
+        Ok(t) => t,
+        Err(_) => return errno(-14),
     };
     let link = match syscall::user_path_str(linkpath_addr) {
         Some(p) => p,
@@ -4345,6 +4363,51 @@ fn do_fstatfs(fd: usize, buf: usize) -> u64 {
         k if k == process::FD_DIR => do_statfs_path(dir_path(entry.sock as u8), buf),
         _ => do_statfs_path("/", buf),
     }
+}
+
+
+/// fchdir(fd): poe o cwd no diretorio do fd (o `df` usa: abre ".",
+/// chdir p/ o alvo, statfs, e volta com fchdir — item 32).
+/// FD_DIR: dir_path; FD_TMPDIR: tmp_full_path; FD_EXT2: o caminho
+/// e reconstruido subindo via ".." (ext2::full_path). Arquivo
+/// comum: ENOTDIR. O cwd do PCB tem 64 bytes (ENAMETOOLONG acima).
+fn do_fchdir(fd: usize) -> u64 {
+    let entry = match unsafe { process::fd_get(fd) } {
+        Some(e) => e,
+        None => return errno(-9),
+    };
+    let mut path = [0u8; 256];
+    let plen = match entry.kind as usize {
+        k if k == process::FD_DIR => {
+            let p = dir_path(entry.sock as u8);
+            let b = p.as_bytes();
+            let n = core::cmp::min(b.len(), 255);
+            path[..n].copy_from_slice(&b[..n]);
+            n
+        }
+        k if k == process::FD_TMPDIR => {
+            crate::tmpfs::tmp_full_path(entry.sock as usize, &mut path)
+        }
+        k if k == process::FD_EXT2 => {
+            crate::ext2::full_path(entry.sock as u32, &mut path)
+        }
+        _ => return errno(-20), // ENOTDIR
+    };
+    if plen == 0 {
+        return errno(-2);
+    }
+    if plen > 63 {
+        return errno(-36); // ENAMETOOLONG: o cwd do PCB tem 64 B
+    }
+    unsafe {
+        let pcb = process::current_pcb_pub();
+        if pcb.is_null() {
+            return errno(-2);
+        }
+        core::ptr::copy_nonoverlapping(path.as_ptr(), (*pcb).cwd.as_mut_ptr(), plen);
+        (*pcb).cwd_len = plen;
+    }
+    0
 }
 
 // --- dispatcher Linux ---
@@ -6099,26 +6162,9 @@ pub fn linux_syscall_dispatch(
             }
         }
         124 => process::current_pid() as u64, // getsid
-        137 | 138 => {
-            // statfs / fstatfs: struct statfs (120 bytes), TMPFS_MAGIC.
-            if !syscall::user_range_ok(a2, 120) {
-                return errno(-14);
-            }
-            for i in 0..120 {
-                w8(a2, i, 0);
-            }
-            w64(a2, 0, 0x01021994); // f_type TMPFS_MAGIC
-            w64(a2, 8, 4096); // f_bsize
-            w64(a2, 16, 8192); // f_blocks
-            w64(a2, 24, 4096); // f_bfree
-            w64(a2, 32, 4096); // f_bavail
-            w64(a2, 40, 1024); // f_files
-            w64(a2, 48, 512); // f_ffree
-            w64(a2, 72, 4096); // f_frsize
-            w64(a2, 80, 1); // f_flags: ST_RDONLY
-            w64(a2, 64, 255); // f_namelen
-            0
-        }
+        // (137/138 statfs/fstatfs: bracos proprios mais abaixo, item 32.
+        // Um stub velho aqui devolvia TMPFS_MAGIC p/ tudo e sombreava
+        // os bracos novos — o match usa o PRIMEIRO que casa.)
         154 => errno(-38), // modify_ldt: sem suporte (nunca existiu aqui — o rotulo antigo "setpgid" estava errado)
         157 => {
             // prctl(option, arg2..arg5). Opcoes implementadas:
@@ -7074,6 +7120,7 @@ pub fn linux_syscall_dispatch(
                 _ => errno(-22),
             }
         }
+        81 => do_fchdir(a1), // fchdir(fd) — o `df` volta ao cwd com ele (item 32)
         82 => {
             // rename(oldpath, newpath). Ambos sob /home: rename no
             // ext2 (mesmo FS). Um lado so no /home: EXDEV. Nenhum

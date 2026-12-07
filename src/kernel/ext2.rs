@@ -2055,6 +2055,74 @@ pub fn set_times(ino: u32, atime: u32, mtime: u32) -> Result<(), i32> {
     Ok(())
 }
 
+/// Reconstrói o caminho absoluto de um inode (p/ fchdir, item 32):
+/// sobe via ".." e acha o nome do inode no pai com dir_entry_at.
+/// Escreve em `out`, retorna o tamanho (0 = erro/muito longo).
+/// Limitado a 32 níveis (ELOOP acima).
+pub fn full_path(ino: u32, out: &mut [u8; 256]) -> usize {
+    let _g = Ext2Guard::acquire();
+    unsafe {
+        if STATE.is_none() {
+            return 0;
+        }
+    }
+    if ino == EXT2_ROOT_INO {
+        out[0] = b'/';
+        return 1;
+    }
+    // Componentes de trás p/ frente, a partir do fim do buffer.
+    let mut pos = 256usize;
+    let mut cur = ino;
+    let mut depth = 0usize;
+    loop {
+        if depth >= 32 {
+            return 0;
+        }
+        depth += 1;
+        let parent = match dir_lookup_l(cur, b"..") {
+            Ok(Some(p)) => p,
+            _ => return 0,
+        };
+        // Nome de `cur` dentro de `parent`.
+        let mut name = [0u8; 255];
+        let mut found: Option<usize> = None;
+        let mut idx = 0usize;
+        loop {
+            match dir_entry_at_l(parent, idx, &mut name) {
+                Some((eino, _, elen)) => {
+                    if eino == cur {
+                        found = Some(elen);
+                        break;
+                    }
+                }
+                None => break,
+            }
+            idx += 1;
+            if idx > 1024 {
+                break;
+            }
+        }
+        let nlen = match found {
+            Some(v) => v,
+            None => return 0,
+        };
+        if pos < nlen + 1 {
+            return 0;
+        }
+        pos -= nlen;
+        out[pos..pos + nlen].copy_from_slice(&name[..nlen]);
+        pos -= 1;
+        out[pos] = b'/';
+        if parent == EXT2_ROOT_INO {
+            break;
+        }
+        cur = parent;
+    }
+    let len = 256 - pos;
+    out.copy_within(pos..256, 0);
+    len
+}
+
 /// Contadores do superbloco p/ statfs (item 32, `df`).
 pub fn total_blocks() -> u32 {
     unsafe {
