@@ -1202,6 +1202,49 @@ pub(crate) fn do_mmap(
             let _ = flags;
             base
         }
+        Some(entry) if entry.kind as usize == process::FD_TMP => {
+            // Arquivo do tmpfs: mesma semantica do FD_FILE (copia
+            // p/ a arena, resto zerado). O git faz mmap do .git/config
+            // (e dos packs) — sem este braco caia em EBADF (item 32:
+            // "unable to mmap ... Bad file descriptor").
+            // MAP_SHARED com escrita NAO e write-through: a copia e
+            // privada, como no FD_FILE (documentado).
+            let idx = entry.sock as usize;
+            let base = crate::anon::alloc(len);
+            if base == 0 {
+                return errno(-12);
+            }
+            let n = unsafe {
+                let dst = core::slice::from_raw_parts_mut(base as *mut u8, len);
+                crate::tmpfs::tmp_read(idx, off, dst)
+            };
+            if n < len {
+                unsafe {
+                    core::ptr::write_bytes((base as *mut u8).add(n), 0, len - n);
+                }
+            }
+            let _ = flags;
+            base
+        }
+        Some(entry) if entry.kind as usize == process::FD_EXT2 => {
+            // Arquivo do ext2 (/home): mesma semantica do FD_FILE.
+            let ino = entry.sock as u32;
+            let base = crate::anon::alloc(len);
+            if base == 0 {
+                return errno(-12);
+            }
+            let n = match crate::ext2::read(ino, off, base, len) {
+                Ok(n) => n,
+                Err(_) => 0,
+            };
+            if n < len {
+                unsafe {
+                    core::ptr::write_bytes((base as *mut u8).add(n), 0, len - n);
+                }
+            }
+            let _ = flags;
+            base
+        }
         _ => errno(-9),
     }
 }
