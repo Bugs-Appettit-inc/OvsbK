@@ -3922,6 +3922,11 @@ fn resolve_proc_tail(pid: usize, f: &str) -> Option<VfsNode> {
     if f == "mounts" {
         return Some(VfsNode::ProcFile(procfs::PF_MOUNTS));
     }
+    // /proc/<pid>/mountinfo: idem (o `df` do coreutils 9.5 le o
+    // mountinfo, nao o mounts — item 32).
+    if f == "mountinfo" {
+        return Some(VfsNode::ProcFile(procfs::PF_MOUNTINFO));
+    }
     let kind = match f {
         "stat" => procfs::PP_STAT,
         "status" => procfs::PP_STATUS,

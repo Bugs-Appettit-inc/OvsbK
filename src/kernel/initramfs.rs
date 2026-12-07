@@ -1791,6 +1791,13 @@ pub static FILES: &[InitFile] = &[
         data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/evtest")),
     },
     InitFile {
+        path: "/bin/tmuxdiag",
+        // Diagnostico passo a passo do server_start do tmux (item
+        // 32): replica daemon + clear_signals + event_reinit +
+        // socket + poll e diz onde o servidor trava.
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/tmuxdiag")),
+    },
+    InitFile {
         path: "/usr/share/man/man1/appstest.1",
         data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/appstest.1")),
     },
