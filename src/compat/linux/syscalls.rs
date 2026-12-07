@@ -1115,7 +1115,10 @@ fn write_stat_ext2(buf: usize, inode: &crate::ext2::Inode, ino: u64) -> u64 {
         return errno(-14);
     }
     let size = inode.size as u64;
-    w64(buf, 0, 2); // st_dev (disco != ramdisk)
+    w64(buf, 0, 0x0800); // st_dev = /dev/vda (major 8, minor 0): o
+    // `df` casa o arquivo com a entrada de montagem comparando o
+    // st_dev com o st_rdev do dispositivo (item 32; antes era 2 e
+    // o df nao achava a entrada — imprimia "-" no lugar de ext2).
     w64(buf, 8, ino); // st_ino
     w64(buf, 16, inode.links as u64); // st_nlink
     w32(buf, 24, inode.mode as u32); // st_mode
@@ -1137,6 +1140,13 @@ fn write_stat_ext2(buf: usize, inode: &crate::ext2::Inode, ino: u64) -> u64 {
 
 /// stat de um caminho (follow = segue link final).
 fn stat_path(path: &str, buf: usize, follow: bool) -> u64 {
+    // Relativo: absolutiza contra o cwd (item 32) — os bracos de
+    // /tmp/ e /home/ so casam absolutos.
+    let mut abuf = [0u8; 256];
+    let path = match abs_str(path, &mut abuf) {
+        Some(s) => s,
+        None => return errno(-2),
+    };
     // /tmp/ (tmpfs, item 13): arvore de arquivos e diretorios.
     if path == "/tmp" || path.starts_with("/tmp/") {
         let rel = path.strip_prefix("/tmp/").unwrap_or("");
@@ -3644,6 +3654,11 @@ fn do_getrandom(buf: usize, len: usize) -> u64 {
 /// /tmp/ e no-op de sucesso (o FS e somente-leitura, mas o chmod e
 /// best-effort p/ a maioria dos programas). Retorna 0.
 fn do_chmod_path(path: &str, mode: u32) -> u64 {
+    let mut abuf = [0u8; 256];
+    let path = match abs_str(path, &mut abuf) {
+        Some(s) => s,
+        None => return errno(-2),
+    };
     // /home (ext2): chmod de verdade no inode.
     if path == "/home" || path.starts_with("/home/") {
         if !crate::ext2::mounted() {
@@ -3682,6 +3697,11 @@ fn do_statx(dirfd: usize, path_addr: usize, flags: usize, buf: usize) -> u64 {
     let path = match syscall::user_path_str(path_addr) {
         Some(p) => p,
         None => return errno(-14),
+    };
+    let mut abuf = [0u8; 256];
+    let path = match abs_str(path, &mut abuf) {
+        Some(s) => s,
+        None => return errno(-2),
     };
     if !syscall::user_range_ok(buf, 256) {
         return errno(-14);
@@ -4349,6 +4369,11 @@ fn do_statfs(path_addr: usize, buf: usize) -> u64 {
         Some(p) => p,
         None => return errno(-14),
     };
+    let mut abuf = [0u8; 256];
+    let path = match abs_str(path, &mut abuf) {
+        Some(s) => s,
+        None => return errno(-2),
+    };
     do_statfs_path(path, buf)
 }
 
@@ -4365,6 +4390,22 @@ fn do_fstatfs(fd: usize, buf: usize) -> u64 {
     }
 }
 
+
+/// Absolutiza `path` (relativo ao cwd) em `out` e devolve o &str.
+/// Caminhos absolutos voltam como estao. Usado pelos bracos que
+/// despacham por prefixo /tmp/ e /home/ (item 32): sem isso, um
+/// caminho relativo sob /tmp nao casava nenhum prefixo e falhava
+/// com ENOENT/EROFS (ex.: `git add ola.txt` com cwd=/tmp/gittest).
+fn abs_str<'a>(path: &'a str, out: &'a mut [u8; 256]) -> Option<&'a str> {
+    if path.as_bytes().first() == Some(&b'/') {
+        return Some(path);
+    }
+    let n = make_absolute(path, out);
+    if n == 0 {
+        return None;
+    }
+    core::str::from_utf8(&out[..n]).ok()
+}
 
 /// fchdir(fd): poe o cwd no diretorio do fd (o `df` usa: abre ".",
 /// chdir p/ o alvo, statfs, e volta com fchdir — item 32).
@@ -4692,6 +4733,11 @@ fn do_sendmsg(fd: usize, msg: usize) -> u64 {
 /// 89 o libdrm falhava com -ENOSYS no `drmGetDevice2` (o
 /// `get_subsystem_type` faz readlink de .../device/subsystem).
 fn do_readlink(path: &str, buf: usize, bufsize: usize) -> u64 {
+    let mut abuf = [0u8; 256];
+    let path = match abs_str(path, &mut abuf) {
+        Some(s) => s,
+        None => return errno(-2),
+    };
     // /tmp (tmpfs, item 32): link no tmpfs.
     if path == "/tmp" || path.starts_with("/tmp/") {
         let rel = path.strip_prefix("/tmp/").unwrap_or("");
@@ -6796,6 +6842,11 @@ pub fn linux_syscall_dispatch(
                 Some(p) => p,
                 None => return errno(-14),
             };
+            let mut abuf = [0u8; 256];
+            let p = match abs_str(p, &mut abuf) {
+                Some(s) => s,
+                None => return errno(-2),
+            };
             if p == "/home" {
                 return if crate::ext2::mounted() { errno(-17) } else { errno(-2) };
             }
@@ -7082,6 +7133,11 @@ pub fn linux_syscall_dispatch(
                 Some(p) => p,
                 None => return errno(-14),
             };
+            let mut abuf = [0u8; 256];
+            let p = match abs_str(p, &mut abuf) {
+                Some(s) => s,
+                None => return errno(-2),
+            };
             if p.starts_with("/home/") {
                 if !crate::ext2::mounted() {
                     return errno(-2);
@@ -7141,6 +7197,16 @@ pub fn linux_syscall_dispatch(
                 Ok(s) => s,
                 Err(_) => return errno(-14),
             };
+            let mut old_abs = [0u8; 256];
+            let old = match abs_str(old, &mut old_abs) {
+                Some(s) => s,
+                None => return errno(-2),
+            };
+            let mut new_abs = [0u8; 256];
+            let new = match abs_str(new, &mut new_abs) {
+                Some(s) => s,
+                None => return errno(-2),
+            };
             let old_home = old.starts_with("/home/");
             let new_home = new.starts_with("/home/");
             // Ambos sob /tmp (tmpfs, item 13): rename na arvore.
@@ -7183,6 +7249,11 @@ pub fn linux_syscall_dispatch(
             let p = match syscall::user_path_str(a1) {
                 Some(p) => p,
                 None => return errno(-14),
+            };
+            let mut abuf = [0u8; 256];
+            let p = match abs_str(p, &mut abuf) {
+                Some(s) => s,
+                None => return errno(-2),
             };
             if p == "/home" {
                 return errno(-16); // EBUSY: nao se remove o ponto de montagem
@@ -7244,6 +7315,16 @@ pub fn linux_syscall_dispatch(
                 Some(p) => p,
                 None => return errno(-14),
             };
+            let mut old_abs = [0u8; 256];
+            let old = match abs_str(old, &mut old_abs) {
+                Some(s) => s,
+                None => return errno(-2),
+            };
+            let mut new_abs = [0u8; 256];
+            let new = match abs_str(new, &mut new_abs) {
+                Some(s) => s,
+                None => return errno(-2),
+            };
             // /home (ext2): hard link dentro do mesmo FS.
             if old.starts_with("/home/") || new.starts_with("/home/") {
                 if !(old.starts_with("/home/") && new.starts_with("/home/")) {
@@ -7284,6 +7365,11 @@ pub fn linux_syscall_dispatch(
             let p = match syscall::user_path_str(a1) {
                 Some(p) => p,
                 None => return errno(-14),
+            };
+            let mut abuf = [0u8; 256];
+            let p = match abs_str(p, &mut abuf) {
+                Some(s) => s,
+                None => return errno(-2),
             };
             if p.starts_with("/home/") {
                 if !crate::ext2::mounted() {
