@@ -593,12 +593,17 @@ pub unsafe fn maybe_resched() {
 /// arena global (NEXT_USER_STACK) com uma stack por processo em VAs
 /// diferentes — com espacos separados, a stack fica no MESMO VA em
 /// todos os processos (o conteudo e que e privado). Arena de stacks de
-/// kernel: 0x0E000000, slot de 12 KB (4 KB de guarda NAO MAPEADA +
-/// 8 KB de stack — item 7 do roadmap); 170 slots cabem em
+/// kernel: 0x0E000000, slot de 20 KB (4 KB de guarda NAO MAPEADA +
+/// 16 KB de stack — item 7 do roadmap, alargado em 2026-12-08: a stack
+/// de 8 KB nao cabia o caminho do execve de binario dinamico
+/// (dispatch 3256B + do_execve_linux 1320B + execve_load 1432B +
+/// elf::load 2184B + load_segments 696B ≈ 8,9 KB > 8 KB — o kernel
+/// parava com KSTACK-OVERFLOW no 1o execve dinamico, syslogd ou
+/// xstart, e o desktop nunca subia); 104 slots cabem em
 /// 0x0E000000-0x0E200000.
 pub const KERNEL_STACK_ARENA: usize = 0x0E00_0000;
-/// Tamanho do slot de stack de kernel: guarda (4 KB) + stack (8 KB).
-pub const KERNEL_STACK_ARENA_SIZE: usize = 0x3000;
+/// Tamanho do slot de stack de kernel: guarda (4 KB) + stack (16 KB).
+pub const KERNEL_STACK_ARENA_SIZE: usize = 0x5000;
 /// Pagina de guarda no inicio de cada slot: NAO MAPEADA (ver
 /// `addrspace_new` — a PT da arena deixa essas paginas zeradas).
 /// Um transbordo da stack cai nela e faulta (#PF supervisor,
@@ -606,8 +611,8 @@ pub const KERNEL_STACK_ARENA_SIZE: usize = 0x3000;
 /// FRAME-CORRUPT do item 2 era exatamente isso: um Box de 6,2 KB
 /// numa stack de 8 KB zerava o frame de retorno do pid 6).
 pub const KSTACK_GUARD_SIZE: usize = 0x1000;
-/// Tamanho util da stack de kernel (8 KB, como antes).
-pub const KERNEL_STACK_SIZE: usize = 0x2000;
+/// Tamanho util da stack de kernel (16 KB).
+pub const KERNEL_STACK_SIZE: usize = 0x4000;
 /// Canario no inicio da regiao mapeada da stack (base da stack +
 /// guarda): escrito no alloc, conferido a cada troca de contexto.
 /// Defesa em profundidade atras da pagina de guarda: um salto por
@@ -615,19 +620,19 @@ pub const KERNEL_STACK_SIZE: usize = 0x2000;
 /// esbarra no canario — ou o atravessa e cai na stack do vizinho,
 /// onde o frame-snap do scheduler pega.
 pub const KSTACK_CANARY: u64 = 0x4B535441434B5F47; // "KSTACK_G"
-/// Fim da arena de stacks de kernel (2 MB = 170 slots de 12 KB). Acima
+/// Fim da arena de stacks de kernel (2 MB = 104 slots de 20 KB). Acima
 /// daqui comeca RAM livre do alocador de frames — entregar stacks alem
 /// disso corromperia frames de usuario (o bump sem teto era o bug:
 /// apos 256 processos criados, a proxima stack invadia a RAM livre).
 pub const KERNEL_STACK_ARENA_END: usize = 0x0E20_0000;
-/// Numero de slots na arena (2 MB / 12 KB).
+/// Numero de slots na arena (2 MB / 20 KB).
 pub const KERNEL_STACK_SLOTS: usize =
     (KERNEL_STACK_ARENA_END - KERNEL_STACK_ARENA) / KERNEL_STACK_ARENA_SIZE;
 static mut NEXT_KERNEL_STACK: usize = KERNEL_STACK_ARENA;
 /// Pilha de stacks livres (reuso, Fase 1 item 4 do roadmap): quando
 /// um processo morre e e reapado, o topo da stack dele volta p/ ca.
 /// Sem isso, sessoes longas (cada xkbcomp/popen cria um processo)
-/// esgotariam a arena de 170 stacks.
+/// esgotariam a arena de 104 stacks.
 static mut KSTACK_FREE: [usize; 256] = [0; 256];
 static mut KSTACK_FREE_COUNT: usize = 0;
 
@@ -637,7 +642,7 @@ fn kstack_slot_base(top: usize) -> usize {
 }
 
 /// True se o endereco e uma pagina de guarda da arena de stacks
-/// (primeiros 4 KB de um slot de 12 KB).
+/// (primeiros 4 KB de um slot de 20 KB).
 pub fn is_kstack_guard(addr: usize) -> bool {
     addr >= KERNEL_STACK_ARENA
         && addr < KERNEL_STACK_ARENA_END
@@ -682,7 +687,7 @@ unsafe fn kstack_arm_canary(top: usize) {
     *canary_addr = KSTACK_CANARY;
 }
 
-/// Aloca uma stack de kernel (8 KB uteis + 4 KB de guarda) na arena.
+/// Aloca uma stack de kernel (16 KB uteis + 4 KB de guarda) na arena.
 /// Reusa uma stack livre se houver; senao avanca o bump. Retorna 0 se
 /// a arena esgotar (o chamador deve falhar a criacao do processo).
 pub unsafe fn alloc_kernel_stack() -> usize {
@@ -693,7 +698,7 @@ pub unsafe fn alloc_kernel_stack() -> usize {
         return top;
     }
     if NEXT_KERNEL_STACK + KERNEL_STACK_ARENA_SIZE > KERNEL_STACK_ARENA_END {
-        crate::serial_write_str("[KSTACK] arena esgotada (170 stacks)\n");
+        crate::serial_write_str("[KSTACK] arena esgotada (104 stacks)\n");
         return 0;
     }
     let top = NEXT_KERNEL_STACK + KERNEL_STACK_ARENA_SIZE;
@@ -713,7 +718,7 @@ pub unsafe fn free_kernel_stack(top: usize) {
         KSTACK_FREE[KSTACK_FREE_COUNT] = top;
         KSTACK_FREE_COUNT += 1;
     }
-    // Lista cheia: vaza (nao acontece — no maximo 170 slots existem).
+    // Lista cheia: vaza (nao acontece — no maximo 104 slots existem).
 }
 
 /// Diagnostico de canario corrompido (item 7 do roadmap): imprime o
@@ -2007,7 +2012,7 @@ pub unsafe fn fork_thread(
 /// remove) e ninguem guarda o ponteiro dele — `children`/`parent`
 /// nunca sao lidos (so escritos na criacao; o `children` do pai e
 /// limpo abaixo por higiene). Sem isso, cada processo que saia vazava
-/// ~6 KB de PCB do heap de 1 MB + 8 KB de stack da arena de 256.
+/// ~6 KB de PCB do heap de 1 MB + 16 KB de stack da arena de 256.
 /// Zombies sem pai vivo (orfaos) nao sao reapados por ninguem e o PCB
 /// deles vaza (mesmo comportamento do Unix classico — o init reapa;
 /// aqui nao ha init reaper ainda). O AddrSpace deles NAO vaza: o

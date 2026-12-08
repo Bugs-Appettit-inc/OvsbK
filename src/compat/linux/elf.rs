@@ -366,7 +366,7 @@ fn load_segments(bytes: &[u8], base: u64, space: *mut crate::addrspace::AddrSpac
     // Interpretador dinamico (PT_INTERP): NAO carrega aqui — o
     // load_segments antigo chamava a si mesmo p/ o interpretador
     // (recursao) e o execve de binario dinamico estourava a stack
-    // de kernel de 12 KB (KSTACK-OVERFLOW em load_segments+0x63,
+    // de kernel de 8 KB uteis (KSTACK-OVERFLOW em load_segments+0x63,
     // visto no boot: o kernel parava no 1o execve dinamico —
     // syslogd ou xstart, conforme o servico). O caminho do execve
     // (dispatch 3256B + do_execve_linux 1320B + execve_load 1432B
