@@ -383,6 +383,29 @@ pub struct PCB {
     pub dumpable: u32,
     /// No-new-privs (prctl PR_SET_NO_NEW_PRIVS).
     pub no_new_privs: bool,
+    /// Capabilities POSIX (Fase 8 item 34): conjuntos efetivo,
+    /// permitido, herdavel e limitante (mascara de 41 bits,
+    /// CAP_LAST_CAP=40). O fork copia; o execve transforma (ver
+    /// caps::apply_execve); o setuid p/ nao-root limpa permitido
+    /// (+efetivo), salvo keep_caps. Processos novos nascem com
+    /// tudo (root); o login limpa ao trocar de usuario.
+    pub cap_effective: u64,
+    pub cap_permitted: u64,
+    pub cap_inheritable: u64,
+    pub cap_bounding: u64,
+    /// keepcaps (prctl PR_SET_KEEPCAPS): o setuid p/ nao-root
+    /// preserva o conjunto permitido.
+    pub keep_caps: bool,
+    /// Seccomp (Fase 8 item 34): 0=desligado, 1=strict, 2=filter.
+    /// Herdado no fork, mantido no execve.
+    pub seccomp_mode: u32,
+    /// Filtro seccomp instalado (Arc compartilhado no fork).
+    pub seccomp_filter: Option<alloc::sync::Arc<crate::seccomp::SeccompFilter>>,
+    /// Namespaces (Fase 8 item 34): indices nas tabelas de
+    /// namespaces.rs (0 = iniciais). O fork compartilha (+1 ref);
+    /// o unshare/clone cria novos.
+    pub uts_ns: usize,
+    pub mount_ns: usize,
     /// Timers POSIX por processo (setitimer): [REAL, VIRTUAL, PROF].
     /// next = tick absoluto do próximo disparo (0 = desligado);
     /// interval = período em ms (0 = one-shot).
@@ -900,18 +923,27 @@ pub fn ruid_suid_of_pid(pid: usize) -> Option<(u32, u32)> {
 }
 
 /// Checagem de permissao POSIX (Fase 8 item 23): `want` traz os bits
-/// R=4, W=2, X=1 sobre (mode, uid, gid) do arquivo. O euid 0 passa
-/// sempre (o root ignora as permissoes, como no Linux). Sem grupos
+/// R=4, W=2, X=1 sobre (mode, uid, gid) do arquivo. O root passa
+/// sempre — no Linux isso e CAP_DAC_OVERRIDE, nao o uid em si (um
+/// processo com euid 0 mas sem a capability no efetivo NAO passa;
+/// e um nao-root com CAP_DAC_OVERRIDE passa). Sem grupos
 /// suplementares no PCB: o grupo considerado e so o egid — um
 /// usuario que e membro de um grupo pelo /etc/group mas nao tem
 /// aquele gid como primario/efetivo nao ganha o acesso de grupo
 /// (limitacao documentada no PROGRESS.md do item 23; o `id` mostra
 /// os grupos, mas o kernel nao os guarda).
 pub fn perm_ok(mode: u32, uid: u32, gid: u32, want: u32) -> bool {
-    let euid = current_euid();
-    if euid == 0 {
+    // CAP_DAC_OVERRIDE (Fase 8 item 34): root com o efetivo cheio
+    // passa, como antes; root que largou a capability nao passa.
+    // CAP_DAC_READ_SEARCH cobre so leitura (o Linux nao da execucao
+    // de arquivo por ela).
+    if crate::caps::capable(crate::caps::CAP_DAC_OVERRIDE) {
         return true;
     }
+    if want == 0o4 && crate::caps::capable(crate::caps::CAP_DAC_READ_SEARCH) {
+        return true;
+    }
+    let euid = current_euid();
     let bits = if euid == uid {
         (mode >> 6) & 0o7
     } else if current_egid() == gid {
@@ -1427,6 +1459,18 @@ pub unsafe fn create_process() -> *mut PCB {
     (*pcb).gid = 0;
     (*pcb).egid = 0;
     (*pcb).sgid = 0;
+    // Capabilities (Fase 8 item 34): processo novo nasce root com
+    // tudo (o login/setuid limpa ao trocar de usuario; o execve
+    // recalcula). Namespaces: os iniciais (0); seccomp desligado.
+    (*pcb).cap_effective = crate::caps::CAP_FULL;
+    (*pcb).cap_permitted = crate::caps::CAP_FULL;
+    (*pcb).cap_inheritable = 0;
+    (*pcb).cap_bounding = crate::caps::CAP_FULL;
+    (*pcb).keep_caps = false;
+    (*pcb).seccomp_mode = 0;
+    (*pcb).seccomp_filter = None;
+    (*pcb).uts_ns = 0;
+    (*pcb).mount_ns = 0;
     (*pcb).dumpable = 1;
     // Limites padrão (getrlimit/setrlimit, Fase 2 item 9): NOFILE =
     // FD_TABLE_SIZE, resto infinito. O alloc_zeroed zerou tudo — sem
@@ -1742,6 +1786,19 @@ pub unsafe fn fork_current(
     // falhava: o neto (pid 20) nunca chegava no waitpid do init.
     (*child).dumpable = (*parent).dumpable;
     (*child).no_new_privs = (*parent).no_new_privs;
+    // Seguranca (Fase 8 item 34): capabilities, keepcaps e seccomp
+    // herdam (como o Linux); namespaces sao compartilhados (+1 ref
+    // em cada — o unshare/clone com NEWUTS/NEWNS troca depois, em
+    // do_fork_linux_ns).
+    (*child).cap_effective = (*parent).cap_effective;
+    (*child).cap_permitted = (*parent).cap_permitted;
+    (*child).cap_inheritable = (*parent).cap_inheritable;
+    (*child).cap_bounding = (*parent).cap_bounding;
+    (*child).keep_caps = (*parent).keep_caps;
+    (*child).seccomp_mode = (*parent).seccomp_mode;
+    (*child).seccomp_filter = (*parent).seccomp_filter.clone();
+    (*child).uts_ns = crate::namespaces::share_uts((*parent).uts_ns);
+    (*child).mount_ns = crate::namespaces::share_mount((*parent).mount_ns);
     (*child).altstack_base = (*parent).altstack_base;
     (*child).altstack_size = (*parent).altstack_size;
     (*child).altstack_flags = (*parent).altstack_flags;
