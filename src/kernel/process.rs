@@ -899,6 +899,29 @@ pub fn ruid_suid_of_pid(pid: usize) -> Option<(u32, u32)> {
     }
 }
 
+/// Checagem de permissao POSIX (Fase 8 item 23): `want` traz os bits
+/// R=4, W=2, X=1 sobre (mode, uid, gid) do arquivo. O euid 0 passa
+/// sempre (o root ignora as permissoes, como no Linux). Sem grupos
+/// suplementares no PCB: o grupo considerado e so o egid — um
+/// usuario que e membro de um grupo pelo /etc/group mas nao tem
+/// aquele gid como primario/efetivo nao ganha o acesso de grupo
+/// (limitacao documentada no PROGRESS.md do item 23; o `id` mostra
+/// os grupos, mas o kernel nao os guarda).
+pub fn perm_ok(mode: u32, uid: u32, gid: u32, want: u32) -> bool {
+    let euid = current_euid();
+    if euid == 0 {
+        return true;
+    }
+    let bits = if euid == uid {
+        (mode >> 6) & 0o7
+    } else if current_egid() == gid {
+        (mode >> 3) & 0o7
+    } else {
+        mode & 0o7
+    };
+    bits & want == want
+}
+
 /// true se existe ao menos um processo vivo (nao-zumbi) no grupo
 /// `pgid`. Usado pelo TIOCGPGRP: se o grupo em primeiro plano morreu,
 /// o chamador volta a ser o primeiro plano em vez de tomar SIGTTIN
@@ -1002,6 +1025,13 @@ pub const FD_NONBLOCK: u8 = 1;
 /// dup3 / pipe2 / epoll_create1 / inotify_init1). O execve fecha
 /// estes fds (ver syscall.rs `execve_load`).
 pub const FD_CLOEXEC: u8 = 2;
+/// Bit 2 de `FdEntry.spare`: O_APPEND (Fase 8 item 23). So vale p/
+/// FD_EXT2/FD_TMP — FD_PROC e FD_SYSDYN usam os bits 2..7 como id
+/// do arquivo e nunca tem O_APPEND. O `fd_dup` copia o `spare`, entao
+/// o flag sobrevive ao dup (como o Linux: o append e da descricao
+/// aberta, compartilhada pelo dup). O `do_write` resolve o offset
+/// p/ o fim do arquivo quando este bit esta ligado.
+pub const FD_APPEND: u8 = 4;
 /// Bits 2..7 de `FdEntry.spare`: id do arquivo p/ FD_PROC (o kind do
 /// arquivo /proc, procfs::PF_*/PP_*) e FD_SYSDYN (o id do arquivo do
 /// /sys e o devfn — ver sysfs::sys_file_id). O `sock` do fd guarda o

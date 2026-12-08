@@ -2197,6 +2197,18 @@ pub(crate) fn execve_load(
     if pcb.is_null() {
         return None;
     }
+    // Backstop do check de execucao (Fase 8 item 23): o arquivo tem
+    // que ser regular e executavel p/ o usuario (bit X p/
+    // dono/grupo/outro; root passa sempre). O pre-check em
+    // do_execve_linux/do_execveat_linux devolve EACCES; aqui a
+    // falha vira None (ENOENT p/ quem chama) — a defesa e p/ o
+    // execve nativo, que nao passa pelo pre-check.
+    let (fmode, fuid, fgid) = crate::compat::linux::syscalls::file_owner_ids(path);
+    if fmode & 0o170000 == 0o040000
+        || !crate::process::perm_ok(fmode, fuid, fgid, 0o1)
+    {
+        return None;
+    }
     let old_space = unsafe { (*pcb).addrspace };
     let new_space = crate::addrspace::addrspace_new();
     if new_space.is_null() {
@@ -2378,6 +2390,17 @@ pub(crate) fn do_execve(
         Some(p) => p,
         None => return errno(-14),
     };
+    // Check de execucao (Fase 8 item 23): sem bit X p/ o usuario,
+    // EACCES — ver o pre-check do execve Linux em syscalls.rs.
+    {
+        let (fmode, fuid, fgid) =
+            crate::compat::linux::syscalls::file_owner_ids(path);
+        if fmode & 0o170000 == 0o040000
+            || !crate::process::perm_ok(fmode, fuid, fgid, 0o1)
+        {
+            return errno(-13);
+        }
+    }
     let (argv, argc) = match copy_user_vec(argv_addr, 0) {
         Some(t) => t,
         None => return errno(-14),
