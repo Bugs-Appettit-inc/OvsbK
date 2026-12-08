@@ -322,14 +322,15 @@ pub struct PCB {
     /// Grupo de processos (setpgid/getpgid/getpgrp). = pid por padrão.
     pub pgid: usize,
     /// Identidades POSIX (Fase 8 item 30): uid/gid real, efetivo e
-    /// salvo. Tudo nasce 0 (root — o ORRA ainda e single-user) e o
-    /// login/sudo os ajusta via setuid/setgid. O fork copia; o execve
-    /// aplica o bit setuid/setgid do arquivo (ou reseta euid p/ ruid,
-    /// como o Linux). A VFS ainda NAO impoe permissoes por uid e o
-    /// kill ainda nao checa EPERM por uid — isso e o item 23
-    /// (multiusuario); os campos existem p/ o login, o sudo, o `id`,
-    /// o SO_PEERCRED e o /proc/<pid>/status ja reportarem valores
-    /// reais.
+    /// salvo. Tudo nasce 0 (root) e o login/sudo os ajusta via
+    /// setuid/setgid. O fork copia; o execve aplica o bit
+    /// setuid/setgid do arquivo (ou reseta euid p/ ruid, como o
+    /// Linux). A VFS impoe permissoes por uid e o kill checa EPERM
+    /// por uid desde a Fase 8 item 23 (multiusuario) — ver
+    /// `perm_ok` em compat/linux/syscalls.rs e `do_kill` em
+    /// kernel/syscall.rs. Os campos existem p/ o login, o sudo, o
+    /// `id`, o SO_PEERCRED e o /proc/<pid>/status ja reportarem
+    /// valores reais.
     pub uid: u32,
     pub euid: u32,
     pub suid: u32,
@@ -880,6 +881,21 @@ pub fn ids_of_pid(pid: usize) -> Option<(u32, u32, u32, u32)> {
             return None;
         }
         Some(((*p).uid, (*p).euid, (*p).gid, (*p).egid))
+    }
+}
+
+/// (ruid, suid) de um pid qualquer — p/ a checagem de permissao do
+/// kill (Fase 8 item 23): o remetente precisa ter euid 0 (CAP_KILL)
+/// ou euid igual ao ruid ou ao suid do alvo (a regra do kill(2) do
+/// Linux). None se o pid nao existe (ou e zumbi — o find_pid ja
+/// exclui zumbis? nao: quem chama decide; aqui so le os campos).
+pub fn ruid_suid_of_pid(pid: usize) -> Option<(u32, u32)> {
+    unsafe {
+        let p = find_pid(pid);
+        if p.is_null() {
+            return None;
+        }
+        Some(((*p).uid, (*p).suid))
     }
 }
 
