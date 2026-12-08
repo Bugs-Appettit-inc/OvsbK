@@ -515,8 +515,12 @@ static mut DISPLAY_H: u32 = 0;
 /// antigo. O scanout_flush usa este id (antes hardcoded 1).
 static mut SCANOUT_RES: u32 = 1;
 /// Proximo id de recurso 2D a criar (monotonico; o QEMU nao se
-/// importa com buracos nos ids).
-static mut NEXT_RES_ID: u32 = 2;
+/// importa com buracos nos ids). Comeca em 3: 1 e o scanout (init)
+/// e 2 e o cursor (cursor_setup) — comecar em 2 colidia com o
+/// cursor e o QEMU rejeitava o CREATE_2D com ERR_UNSPEC (0x1203),
+/// o que quebrava o modeset do item 39. Os recursos 3D (DRM)
+/// comecam em 1000 (FIRST_RES_ID em drm.rs), sem colisao.
+static mut NEXT_RES_ID: u32 = 3;
 static mut CURSOR_READY: bool = false;
 static mut CURSOR_LAST_X: i32 = -1;
 static mut CURSOR_LAST_Y: i32 = -1;
