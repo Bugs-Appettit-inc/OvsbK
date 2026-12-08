@@ -23,6 +23,11 @@ ASM_SOURCES := $(shell find src -name '*.asm' 2>/dev/null) src/boot/linker.ld
 # No OvsbK sozinho nao ha userland/ — a lista fica vazia e nada muda.
 USERLAND_EMBEDDED := $(shell find ../userland/build -type f 2>/dev/null)
 
+# `all` tem que ser o PRIMEIRO alvo: o make sem argumento compila o
+# kernel (um alvo vazio como FORCE antes daqui faria o `make` nao
+# fazer nada e a ISO sair com o kernel velho em silencio).
+all: $(KERNEL)
+
 .PHONY: all kernel check clean
 
 # Build de dev (Fase 9 item 36): DEV_TESTS=1 embute os programas de
@@ -45,8 +50,6 @@ FORCE:
 $(FEATURE_STAMP): FORCE
 	@mkdir -p $(BUILD_DIR)
 	@if [ "$$(cat $(FEATURE_STAMP) 2>/dev/null)" != "$(CARGO_FEATURES)" ]; then echo '$(CARGO_FEATURES)' > $(FEATURE_STAMP); fi
-
-all: $(KERNEL)
 
 kernel: $(KERNEL)
 
