@@ -152,7 +152,7 @@ pub fn user_cstr_copy(ptr: usize, buf: &mut [u8]) -> Option<usize> {
     if ptr < 4096 {
         return None;
     }
-    let max = core::cmp::min(buf.len(), 256);
+    let max = core::cmp::min(buf.len(), 1024);
     // Valida pagina a pagina, a medida que le (NAO o range inteiro de
     // 256 de uma vez): uma string perto do fim de uma regiao mapeada
     // (ex.: envp no topo da stack do X, fim do .rodata) tem a janela de

@@ -774,7 +774,7 @@ pub fn build_stack(
         return 0;
     }
     for (i, s) in argv.iter().enumerate() {
-        if s.len() + 1 > 256 {
+        if s.len() + 1 > 1024 {
             return 0;
         }
         rsp -= s.len() + 1;
@@ -980,9 +980,10 @@ pub fn spawn_elf(path: &str, argv: &[&[u8]]) -> usize {
 
 /// Copia o argv do userland (ponteiros + strings) para buffers do
 /// kernel. `argv_ptr` e o endereco do array de ponteiros no userland.
-/// Retorna as strings (em buffers estaticos, max 64 args de 256 bytes
-/// — item 21: o collect2 do GCC passa 21 args; o teto de 16 truncava
-/// o argv e o link perdia -lgcc/-lc/crtend.o/crtn.o).
+/// Retorna as strings (em buffers estaticos, max 64 args de 1024 bytes
+/// — item 21: o collect2 do GCC passa 21 args (teto era 16) e o driver
+/// exporta LIBRARY_PATH/COMPILER_PATH com ~300-400 bytes (teto era 256:
+/// o copy falhava com EFAULT no envp[15]).
 /// Copia um vetor de strings do userland (argv/envp) para buffers
 /// estaticos do kernel. `slot` escolhe o buffer: 0=argv, 1=envp.
 /// DOIS buffers sao obrigatorios: argv e envp sao copiados em
@@ -993,15 +994,15 @@ pub fn copy_user_argv(
     argv_ptr: usize,
     slot: usize,
 ) -> Option<([&'static [u8]; 64], usize)> {
-    static mut BUFS_A: [[u8; 256]; 64] = [[0; 256]; 64];
-    static mut BUFS_B: [[u8; 256]; 64] = [[0; 256]; 64];
+    static mut BUFS_A: [[u8; 1024]; 64] = [[0; 1024]; 64];
+    static mut BUFS_B: [[u8; 1024]; 64] = [[0; 1024]; 64];
     // Ponteiro cru para o buffer escolhido (estatico = 'static).
     // Usar &mut aqui conflita com o borrow checker: o `out` guarda
     // refs 'static para o buffer enquanto o loop ainda escreve nele.
     let base = if slot == 0 {
-        core::ptr::addr_of_mut!(BUFS_A) as *mut [u8; 256]
+        core::ptr::addr_of_mut!(BUFS_A) as *mut [u8; 1024]
     } else {
-        core::ptr::addr_of_mut!(BUFS_B) as *mut [u8; 256]
+        core::ptr::addr_of_mut!(BUFS_B) as *mut [u8; 1024]
     };
     let mut out: [&'static [u8]; 64] = [&[]; 64];
     let mut count = 0;
