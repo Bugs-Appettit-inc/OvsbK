@@ -424,11 +424,13 @@ fn load_segments(bytes: &[u8], base: u64, space: *mut crate::addrspace::AddrSpac
 }
 
 /// Le um arquivo inteiro da VFS gravavel (/home ext2 ou /tmp
-/// tmpfs) para o heap do kernel. Teto de 8 MiB — binarios
-/// instalados sao pequenos (o hello-pkg tem 35 KiB) e o heap do
-/// kernel nao comporta um Vec arbitrario. Devolve None se nao
-/// existir, nao for arquivo regular ou passar do teto.
-const VFS_EXEC_MAX: usize = 8 * 1024 * 1024;
+/// tmpfs) para o heap do kernel. Teto de 48 MiB (item 21, GCC): o
+/// cc1 estatico musl tem ~32 MiB (stripado); o teto antigo de 8 MiB
+/// (binarios instalados pequenos, ex.: hello-pkg 35 KiB) impedia o
+/// exec do compilador a partir do /home. O heap do kernel e 96 MiB
+/// (linker.ld), entao o Vec de 48 MiB cabe com folga. Devolve None
+/// se nao existir, nao for arquivo regular ou passar do teto.
+const VFS_EXEC_MAX: usize = 48 * 1024 * 1024;
 
 fn read_vfs_file(path: &str) -> Option<Vec<u8>> {
     if let Some(rest) = path.strip_prefix("/home/") {
