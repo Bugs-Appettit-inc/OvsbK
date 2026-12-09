@@ -2248,9 +2248,9 @@ pub(crate) fn do_fork(frame: *mut Frame) -> usize {
 pub(crate) fn copy_user_vec(
     ptr: usize,
     slot: usize,
-) -> Option<([&'static [u8]; 16], usize)> {
+) -> Option<([&'static [u8]; 64], usize)> {
     if ptr == 0 {
-        return Some(([&[]; 16], 0));
+        return Some(([&[]; 64], 0));
     }
     crate::compat::linux::elf::copy_user_argv(ptr, slot)
 }
@@ -2294,7 +2294,7 @@ pub(crate) fn execve_load(
     // resolucao acontece ANTES de criar o espaco novo (so le
     // arquivos; nao toca no PCB nem no addrspace atual). O argv
     // reescrito ganha no max 2 entradas (interp + opt-arg) sobre
-    // as 16 dos callers — o buffer fixo de 18 cobre.
+    // as 64 dos callers — o buffer fixo de 66 cobre.
     let (load_path_owned, argv_owned) =
         match crate::compat::linux::elf::resolve_shebang(path, argv) {
             Some(t) => t,
@@ -2304,8 +2304,8 @@ pub(crate) fn execve_load(
         Ok(s) => s,
         Err(_) => return None,
     };
-    let mut argv_refs: [&[u8]; 18] = [&[]; 18];
-    if argv_owned.len() > 18 {
+    let mut argv_refs: [&[u8]; 66] = [&[]; 66];
+    if argv_owned.len() > 66 {
         return None;
     }
     for i in 0..argv_owned.len() {
@@ -2536,11 +2536,11 @@ pub(crate) fn do_execve(
         Some(t) => t,
         None => return errno(-14),
     };
-    let mut argv_refs: [&[u8]; 16] = [&[]; 16];
+    let mut argv_refs: [&[u8]; 64] = [&[]; 64];
     for i in 0..argc {
         argv_refs[i] = argv[i];
     }
-    let mut envp_refs: [&[u8]; 16] = [&[]; 16];
+    let mut envp_refs: [&[u8]; 64] = [&[]; 64];
     for i in 0..envc {
         envp_refs[i] = envp[i];
     }
