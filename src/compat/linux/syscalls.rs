@@ -4310,40 +4310,6 @@ fn do_execve_linux(path_addr: usize, argv_addr: usize, envp_addr: usize) -> u64 
             return errno(-14);
         }
     };
-    // Diagnostico item 21: o que o kernel copiou p/ o exec do collect2.
-    if apath.len() >= 8 && &apath[apath.len() - 8..] == "collect2" {
-        crate::serial_write_str("[EXEC] collect2 copy argc=");
-        crate::serial_write_hex(argc);
-        crate::serial_write_str(" envc=");
-        crate::serial_write_hex(envc);
-        crate::serial_write_str(" argv_ptr=");
-        crate::serial_write_hex(argv_addr);
-        crate::serial_write_str(" envp_ptr=");
-        crate::serial_write_hex(envp_addr);
-        crate::serial_write_str("\n");
-        let mut k = 0usize;
-        while k < argc {
-            crate::serial_write_str("[EXEC] argv[");
-            crate::serial_write_hex(k);
-            crate::serial_write_str("] ptr=");
-            crate::serial_write_hex(argv[k].as_ptr() as usize);
-            crate::serial_write_str(" len=");
-            crate::serial_write_hex(argv[k].len());
-            crate::serial_write_str("\n");
-            k += 1;
-        }
-        let mut j = 0usize;
-        while j < envc {
-            crate::serial_write_str("[EXEC] envp[");
-            crate::serial_write_hex(j);
-            crate::serial_write_str("] ptr=");
-            crate::serial_write_hex(envp[j].as_ptr() as usize);
-            crate::serial_write_str(" len=");
-            crate::serial_write_hex(envp[j].len());
-            crate::serial_write_str("\n");
-            j += 1;
-        }
-    }
     // Check de execucao (Fase 8 item 23): sem bit X p/ o usuario,
     // EACCES — antes qualquer arquivo legivel era "executavel".
     let xc = execve_x_check(apath);
