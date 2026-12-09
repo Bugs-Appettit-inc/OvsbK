@@ -2365,6 +2365,10 @@ pub(crate) fn execve_load(
     let loaded = match loaded {
         Some(l) => l,
         None => {
+            // Diagnostico item 21: onde o load do collect2 falha.
+            crate::serial_write_str("[EXEC] load fail path=");
+            crate::serial_write_str(path);
+            crate::serial_write_str("\n");
             // Falha: volta p/ o espaco antigo e destroi o novo.
             restore_old(pcb, old_space, new_space);
             return None;
@@ -2372,6 +2376,7 @@ pub(crate) fn execve_load(
     };
     let (base, top) = crate::addrspace::map_user_stack(new_space);
     if base == 0 {
+        crate::serial_write_str("[EXEC] stack fail (sem frames p/ stack 8MB)\n");
         if loaded.dyn_base != 0 {
             crate::compat::linux::elf::dyn_slot_release(loaded.dyn_base);
         }
@@ -2389,6 +2394,11 @@ pub(crate) fn execve_load(
         loaded.at_base,
     );
     if rsp == 0 {
+        crate::serial_write_str("[EXEC] build_stack fail argc=");
+        crate::serial_write_hex(argv.len());
+        crate::serial_write_str(" envc=");
+        crate::serial_write_hex(envp.len());
+        crate::serial_write_str("\n");
         if loaded.dyn_base != 0 {
             crate::compat::linux::elf::dyn_slot_release(loaded.dyn_base);
         }
