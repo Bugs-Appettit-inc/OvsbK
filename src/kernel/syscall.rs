@@ -2672,10 +2672,19 @@ pub(crate) fn do_lseek(fd: usize, offset: usize, whence: usize) -> usize {
     // tmpfs (item 13): o Linux permite seek alem do EOF — o proximo
     // write cria um buraco de zeros (o tmp_write ja zera o gap). O
     // teto e o tamanho maximo de um arquivo tmpfs (TMP_MAX_FILE);
-    // alem dele, EINVAL. Os outros fds mantem o EINVAL documentado
-    // (ext2: item 12; initramfs/memfd/bloco).
+    // alem dele, EINVAL. O ext2 (item 21) segue o mesmo contrato: o
+    // ld escreve a saida buscando alem do EOF (o arquivo nasce com
+    // tamanho 0 e a 1a secao vai p/ alem dos headers) — com o teto
+    // em `size` o seek dava EINVAL e o ld falhava com "file
+    // truncated". O write alem do EOF ja cria buraco (blocos nao
+    // alocados leem zero). Teto: 4 GiB-1 (u32, o alcance do
+    // inode.size); alem disso o write falha com EFBIG. Bloco
+    // (/dev/vda, pendrive), initramfs e memfd mantem o teto em
+    // `size` (dispositivo nao estende; initramfs e so leitura).
     let limit = if entry.kind as usize == process::FD_TMP {
         crate::tmpfs::TMP_MAX_FILE
+    } else if entry.kind as usize == process::FD_EXT2 {
+        0xFFFF_FFFFusize
     } else {
         size
     };
