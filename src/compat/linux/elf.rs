@@ -785,7 +785,7 @@ pub fn build_stack(
         argv_ptrs[i] = rsp;
     }
     for (i, s) in envp.iter().enumerate() {
-        if s.len() + 1 > 256 {
+        if s.len() + 1 > 1024 {
             return 0;
         }
         rsp -= s.len() + 1;
