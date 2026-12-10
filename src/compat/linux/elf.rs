@@ -50,6 +50,7 @@ const AT_PHNUM: u64 = 5;
 const AT_PAGESZ: u64 = 6;
 const AT_BASE: u64 = 7;
 const AT_ENTRY: u64 = 9;
+const AT_RANDOM: u64 = 25;
 
 pub struct Loaded {
     pub entry: u64,
@@ -1006,13 +1007,28 @@ pub fn build_stack(
         }
         envp_ptrs[i] = rsp;
     }
+    // 1b. AT_RANDOM (ABI do Linux): 16 bytes aleatorios na stack. A
+    // glibc (__libc_start_main_impl) le o _dl_random p/ o canary do
+    // stack protector — sem AT_RANDOM o _dl_random fica NULL e o
+    // binario morre com SIGSEGV antes do main (rip no _dl_random,
+    // addr=0x0). O musl tolera a falta, por isso os binarios do ORRA
+    // nunca viram o buraco; qualquer binario glibc estatico (o
+    // bigbin de teste, e no futuro um binario vindo de fora) precisa
+    // dele. Fonte: fill_random (xorshift64*, o mesmo do getrandom).
+    let mut rand_bytes: [u8; 16] = [0; 16];
+    crate::syscall::fill_random(&mut rand_bytes);
+    rsp -= 16;
+    unsafe {
+        core::ptr::copy_nonoverlapping(rand_bytes.as_ptr(), rsp as *mut u8, 16);
+    }
+    let at_random = rsp;
     // 2. auxv + envp + argv + argc, com alinhamento de 16.
     // AT_PHDR/AT_PHENT/AT_PHNUM sao obrigatorios p/ PIE (musl se reloca
     // por eles); sem eles o programa trava antes da 1a syscall.
     // AT_BASE (base do interpretador) so existe com interpretador:
     // sem ele o ld-musl usa o fallback dos phdrs e se reloca errado
     // (ver Loaded::at_base — causa raiz do giro do ET_DYN, item 8).
-    let mut auxv: [(u64, u64); 7] = [(0, 0); 7];
+    let mut auxv: [(u64, u64); 8] = [(0, 0); 8];
     let mut naux = 0;
     auxv[naux] = (AT_PHDR, phdr);
     naux += 1;
@@ -1027,6 +1043,8 @@ pub fn build_stack(
         naux += 1;
     }
     auxv[naux] = (AT_ENTRY, at_entry);
+    naux += 1;
+    auxv[naux] = (AT_RANDOM, at_random as u64);
     naux += 1;
     auxv[naux] = (AT_NULL, 0);
     naux += 1;
