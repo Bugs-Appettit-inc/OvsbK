@@ -401,23 +401,33 @@ impl ElfSource {
 fn load_segments(src: &ElfSource, base: u64, space: *mut crate::addrspace::AddrSpace) -> Option<SegLoad> {
     // Cabecalho ELF (64 B), lido da fonte — nao do buffer inteiro.
     if src.size() < 64 {
+        crate::serial_write_str("[LOAD] small size=");
+        crate::serial_write_num(src.size());
+        crate::serial_write_str("\n");
         return None;
     }
     let mut hdr = [0u8; 64];
     if src.read_at(0, hdr.as_mut_ptr(), 64)? != 64 {
+        crate::serial_write_str("[LOAD] hdr read fail\n");
         return None;
     }
     if hdr[EI_MAG0..EI_MAG0 + 4] != [0x7F, b'E', b'L', b'F'] {
+        crate::serial_write_str("[LOAD] bad magic\n");
         return None;
     }
     if hdr[4] != 2 || hdr[5] != 1 {
+        crate::serial_write_str("[LOAD] bad class\n");
         return None; // so ELF64 little-endian
     }
     let ty = rd16(&hdr, 16);
     if ty != ET_EXEC && ty != ET_DYN {
+        crate::serial_write_str("[LOAD] bad type ty=");
+        crate::serial_write_num(ty as usize);
+        crate::serial_write_str("\n");
         return None;
     }
     if rd16(&hdr, 18) != EM_X86_64 {
+        crate::serial_write_str("[LOAD] bad machine\n");
         return None;
     }
     let entry = base + rd64(&hdr, 24);
@@ -425,6 +435,13 @@ fn load_segments(src: &ElfSource, base: u64, space: *mut crate::addrspace::AddrS
     let phentsize = rd16(&hdr, 54) as usize;
     let phnum = rd16(&hdr, 56) as usize;
     if phoff == 0 || phentsize < 56 || phnum == 0 || phnum > 16 {
+        crate::serial_write_str("[LOAD] bad phdr-hdr phoff=");
+        crate::serial_write_num(phoff);
+        crate::serial_write_str(" phentsize=");
+        crate::serial_write_num(phentsize);
+        crate::serial_write_str(" phnum=");
+        crate::serial_write_num(phnum);
+        crate::serial_write_str("\n");
         return None;
     }
     let mut brk_base: usize = 0;
@@ -449,6 +466,9 @@ fn load_segments(src: &ElfSource, base: u64, space: *mut crate::addrspace::AddrS
         }
         let mut phb = [0u8; 56];
         if src.read_at(ph, phb.as_mut_ptr(), 56)? != 56 {
+            crate::serial_write_str("[LOAD] phdr read fail i=");
+            crate::serial_write_num(i);
+            crate::serial_write_str("\n");
             return None;
         }
         let p_type = rd32(&phb, 0);
@@ -502,9 +522,21 @@ fn load_segments(src: &ElfSource, base: u64, space: *mut crate::addrspace::AddrS
             nsegs += 1;
         }
         if !vaddr_ok(vaddr) || !vaddr_ok(vaddr + memsz as u64 - 1) {
+            crate::serial_write_str("[LOAD] vaddr fail vaddr=0x");
+            crate::serial_write_hex(vaddr as usize);
+            crate::serial_write_str(" memsz=0x");
+            crate::serial_write_hex(memsz);
+            crate::serial_write_str("\n");
             return None;
         }
         if offset.checked_add(filesz)? > src.size() {
+            crate::serial_write_str("[LOAD] bounds fail off=0x");
+            crate::serial_write_hex(offset);
+            crate::serial_write_str(" filesz=0x");
+            crate::serial_write_hex(filesz);
+            crate::serial_write_str(" size=0x");
+            crate::serial_write_hex(src.size());
+            crate::serial_write_str("\n");
             return None;
         }
         // Fase 1 do roadmap: com espacos por processo, as paginas do
@@ -526,6 +558,14 @@ fn load_segments(src: &ElfSource, base: u64, space: *mut crate::addrspace::AddrS
                 (*space).map_anon_keep(seg_start, seg_end - seg_start, crate::addrspace::PTE_USER_FLAGS)
             }
         {
+            // Diagnostico: um segmento grande falha aqui por falta
+            // de frames (e nao por bug do loader) — o free_frames
+            // do [EXEC] load fail decide entre as duas causas.
+            crate::serial_write_str("[LOAD] map fail vaddr=0x");
+            crate::serial_write_hex(vaddr as usize);
+            crate::serial_write_str(" len=0x");
+            crate::serial_write_hex(seg_end - seg_start);
+            crate::serial_write_str("\n");
             return None;
         }
         // Copia do segmento em fatias de ate SEG_READ_CHUNK, DIRETO
@@ -537,8 +577,27 @@ fn load_segments(src: &ElfSource, base: u64, space: *mut crate::addrspace::AddrS
         let mut done = 0usize;
         while done < filesz {
             let want = core::cmp::min(filesz - done, SEG_READ_CHUNK);
-            let n = src.read_at(offset + done, unsafe { dst.add(done) }, want)?;
+            let n = match src.read_at(offset + done, unsafe { dst.add(done) }, want) {
+                Some(n) => n,
+                None => {
+                    crate::serial_write_str("[LOAD] copy fail off=0x");
+                    crate::serial_write_hex(offset + done);
+                    crate::serial_write_str(" done=0x");
+                    crate::serial_write_hex(done);
+                    crate::serial_write_str(" filesz=0x");
+                    crate::serial_write_hex(filesz);
+                    crate::serial_write_str("\n");
+                    return None;
+                }
+            };
             if n == 0 {
+                crate::serial_write_str("[LOAD] copy short off=0x");
+                crate::serial_write_hex(offset + done);
+                crate::serial_write_str(" done=0x");
+                crate::serial_write_hex(done);
+                crate::serial_write_str(" filesz=0x");
+                crate::serial_write_hex(filesz);
+                crate::serial_write_str("\n");
                 return None;
             }
             done += n;
@@ -803,10 +862,26 @@ pub fn load(path: &str, space: *mut crate::addrspace::AddrSpace) -> Option<Loade
     // `pkg`, Fase 8 item 22). Streaming: o arquivo nunca e
     // materializado no heap (ver ElfSource) — o `load_segments`
     // le por partes, direto da fonte.
-    let src = ElfSource::open(cur)?;
+    let src = match ElfSource::open(cur) {
+        Some(s) => s,
+        None => {
+            crate::serial_write_str("[LOAD] open fail path=");
+            crate::serial_write_str(cur);
+            crate::serial_write_str("\n");
+            return None;
+        }
+    };
     // Base do programa: ET_DYN (PIE) -> slot proprio (refcount);
     // ET_EXEC -> 0. Sem slot livre, o execve falha (ENOMEM).
-    let ty = src.elf_type()?;
+    let ty = match src.elf_type() {
+        Some(t) => t,
+        None => {
+            crate::serial_write_str("[LOAD] type fail path=");
+            crate::serial_write_str(cur);
+            crate::serial_write_str("\n");
+            return None;
+        }
+    };
     let (base, dyn_base) = if ty == ET_DYN {
         match dyn_slot_alloc() {
             Some(b) => (b, b),

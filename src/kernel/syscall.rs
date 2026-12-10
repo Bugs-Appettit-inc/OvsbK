@@ -2366,8 +2366,13 @@ pub(crate) fn execve_load(
         Some(l) => l,
         None => {
             // Diagnostico item 21: onde o load do collect2 falha.
+            // Frames livres juntos: um binario grande falha no
+            // map_anon_keep por falta de RAM (e nao por bug do
+            // loader) — o numero aqui decide entre as duas causas.
             crate::serial_write_str("[EXEC] load fail path=");
             crate::serial_write_str(path);
+            crate::serial_write_str(" free_frames=");
+            crate::serial_write_num(crate::addrspace::frame_free_count());
             crate::serial_write_str("\n");
             // Falha: volta p/ o espaco antigo e destroi o novo.
             restore_old(pcb, old_space, new_space);
