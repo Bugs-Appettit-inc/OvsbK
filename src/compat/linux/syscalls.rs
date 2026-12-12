@@ -5681,8 +5681,52 @@ fn do_recvmsg(fd: usize, msg: usize) -> u64 {
     } else {
         w64(msg, 40, 0);
     }
+    // SCM_CREDENTIALS (SO_PASSCRED, WebKitGTK): se o receptor ligou
+    // o flag e alguem ja enviou, anexa o cmsg (SOL_SOCKET /
+    // SCM_CREDENTIALS + struct ucred pid/uid/gid, 12 bytes) DEPOIS de
+    // um eventual SCM_RIGHTS — ou no inicio do buffer se nao houve
+    // fds. cmsg_len = CMSG_LEN(12) = 32 (cabecalho de 16 + 12 de dado
+    // alinhado p/ 16). Sem espaco no buffer de controle: MSG_CTRUNC.
+    if is_sock && crate::socket::passcred(sock) {
+        if let Some((pid, uid, gid)) = crate::socket::sender_cred(sock) {
+            let used = r64(msg, 40) as usize; // ja escrito pelo SCM_RIGHTS (0 se nada)
+            let off = (used + 7) & !7;
+            if control != 0 && off + 32 <= controllen {
+                w64(control + off, 0, 32); // cmsg_len
+                w32(control + off, 8, 1); // cmsg_level = SOL_SOCKET
+                w32(control + off, 12, 2); // cmsg_type = SCM_CREDENTIALS
+                w32(control + off, 16, pid);
+                w32(control + off, 20, uid);
+                w32(control + off, 24, gid);
+                w64(msg, 40, (off + 32) as u64); // msg_controllen
+            } else {
+                msg_flags |= 0x8; // MSG_CTRUNC
+            }
+        }
+    }
     w32(msg, 48, msg_flags);
     total as u64
+}
+
+/// Registra a credencial do processo atual como remetente no peer do
+/// socket `fd` (p/ o SCM_CREDENTIALS do recvmsg dele). Sem peer ou
+/// fd nao-socket: no-op. Chamado pelo sendmsg quando pelo menos 1
+/// byte foi escrito.
+fn note_send_cred(fd: usize) {
+    let sock = match unsafe { process::fd_get(fd) } {
+        Some(e) if e.kind as usize == process::FD_SOCKET => e.sock as usize,
+        _ => return,
+    };
+    let peer = match crate::socket::peer_of(sock) {
+        Some(p) => p,
+        None => return,
+    };
+    let pid = process::current_pid();
+    let cred = match process::ids_of_pid(pid) {
+        Some((_uid, euid, _gid, egid)) => (pid as u32, euid, egid),
+        None => (pid as u32, 0, 0),
+    };
+    crate::socket::note_sender(peer, cred);
 }
 
 fn do_sendmsg(fd: usize, msg: usize) -> u64 {
@@ -5824,6 +5868,7 @@ fn do_sendmsg(fd: usize, msg: usize) -> u64 {
         let n = syscall::do_write(fd, base, len);
         if (n as i64) < 0 {
             if total > 0 {
+                note_send_cred(fd);
                 return total as u64;
             }
             return n as u64; // propaga -errno
@@ -5832,6 +5877,9 @@ fn do_sendmsg(fd: usize, msg: usize) -> u64 {
         if (n as usize) < len {
             break; // parcial: nao tenta os proximos iovecs
         }
+    }
+    if total > 0 {
+        note_send_cred(fd);
     }
     // SCM_RIGHTS (item 32, tmux): o cliente passa stdin/stdout p/ o
     // servidor no identify. Le os fds do cmsghdr (SOL_SOCKET /
@@ -7247,7 +7295,27 @@ pub fn linux_syscall_dispatch(
             }
         }
         53 => syscall::do_socketpair(a1, a2, a3, a4) as u64,
-        54 => 0, // setsockopt
+        54 => {
+            // setsockopt(fd, level, optname, optval, optlen).
+            // SO_PASSCRED (SOL_SOCKET=1, optname=16): com o flag, o
+            // recvmsg anexa um cmsg SCM_CREDENTIALS com a credencial
+            // do remetente (WebKitGTK). Outras opcoes continuam no
+            // stub (0, sem efeito).
+            if a2 == 1 && a3 == 16 {
+                match unsafe { process::fd_get(a1) } {
+                    Some(e) if e.kind as usize == process::FD_SOCKET => {
+                        let on = a4 != 0
+                            && syscall::user_range_ok(a4, 4)
+                            && r32(a4, 0) != 0;
+                        crate::socket::set_passcred(e.sock as usize, on);
+                        0
+                    }
+                    _ => errno(-9), // EBADF: fd invalido ou nao-socket
+                }
+            } else {
+                0
+            }
+        }
         55 => {
             // getsockopt(fd, level, optname, optval, optlen) — item 32.
             // SO_PEERCRED (SOL_SOCKET=1, optname=17): struct ucred
@@ -7255,7 +7323,23 @@ pub fn linux_syscall_dispatch(
             // o server_acl_join; o stub antigo devolvia 0 sem
             // escrever nada e o musl lia lixo da pilha como uid.
             // Outras opcoes continuam no stub (0, sem escrever).
-            if a2 == 1 && a3 == 17 {
+            // SO_PASSCRED (SOL_SOCKET=1, optname=16): devolve 1 se o
+            // flag esta ligado no socket, 0 se nao.
+            if a2 == 1 && a3 == 16 {
+                match unsafe { process::fd_get(a1) } {
+                    Some(e) if e.kind as usize == process::FD_SOCKET => {
+                        let on = crate::socket::passcred(e.sock as usize);
+                        if a4 != 0 && syscall::user_range_ok(a4, 4) {
+                            w32(a4, 0, on as u32);
+                        }
+                        if a5 != 0 && syscall::user_range_ok(a5, 4) {
+                            w32(a5, 0, 4);
+                        }
+                        0
+                    }
+                    _ => errno(-9), // EBADF: fd invalido ou nao-socket
+                }
+            } else if a2 == 1 && a3 == 17 {
                 let fd = a1 as usize;
                 let cred = match unsafe { process::fd_get(fd) } {
                     Some(e) if e.kind as usize == process::FD_SOCKET => {
