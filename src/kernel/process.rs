@@ -1415,6 +1415,8 @@ pub unsafe fn find_subreaper(pid: usize) -> usize {
 
 /// Duplica um fd (dup): copia a entrada para o menor fd livre.
 /// Retorna o fd novo ou None. Endpoints de socket ganham +1 ref.
+/// Como no Linux, o fd novo NAO herda FD_CLOEXEC (o dup limpa o
+/// flag; so o fcntl F_DUPFD_CLOEXEC o liga).
 pub unsafe fn fd_dup(fd: usize) -> Option<usize> {
     let pcb = current_pcb();
     if pcb.is_null() || fd >= FD_TABLE_SIZE {
@@ -1426,7 +1428,7 @@ pub unsafe fn fd_dup(fd: usize) -> Option<usize> {
     }
     let new_fd = fd_alloc(entry.kind, entry.sock)?;
     (*(*pcb).fds).entries[new_fd].off = entry.off;
-    (*(*pcb).fds).entries[new_fd].spare = entry.spare;
+    (*(*pcb).fds).entries[new_fd].spare = entry.spare & !FD_CLOEXEC;
     let k = entry.kind as usize;
     if k == FD_SOCKET || k == FD_PTY_MASTER || k == FD_PTY_SLAVE {
         crate::socket::add_ref(entry.sock as usize);
@@ -1475,7 +1477,9 @@ pub unsafe fn fd_install(entry: FdEntry) -> Option<usize> {
 }
 
 /// Duplica um fd para o menor fd livre >= `min` (fcntl F_DUPFD).
-pub unsafe fn fd_dup_min(fd: usize, min: usize) -> Option<usize> {
+/// `cloexec`: true p/ F_DUPFD_CLOEXEC (liga FD_CLOEXEC no fd novo),
+/// false p/ F_DUPFD (limpa o flag, como no Linux).
+pub unsafe fn fd_dup_min(fd: usize, min: usize, cloexec: bool) -> Option<usize> {
     let pcb = current_pcb();
     if pcb.is_null() || fd >= FD_TABLE_SIZE || min >= FD_TABLE_SIZE {
         return None;
@@ -1492,6 +1496,11 @@ pub unsafe fn fd_dup_min(fd: usize, min: usize) -> Option<usize> {
         if (*(*pcb).fds).entries[new_fd].kind as usize == FD_NONE {
             (*(*pcb).fds).entries[new_fd] = entry;
             (*(*pcb).fds).entries[new_fd].off = entry.off;
+            if cloexec {
+                (*(*pcb).fds).entries[new_fd].spare |= FD_CLOEXEC;
+            } else {
+                (*(*pcb).fds).entries[new_fd].spare &= !FD_CLOEXEC;
+            }
             let k = entry.kind as usize;
             if k == FD_SOCKET || k == FD_PTY_MASTER || k == FD_PTY_SLAVE {
                 crate::socket::add_ref(entry.sock as usize);
@@ -1534,6 +1543,8 @@ pub unsafe fn fd_dup2(fd: usize, newfd: usize) -> Option<usize> {
     }
     fd_close(newfd);
     (*(*pcb).fds).entries[newfd] = entry;
+    // dup2 tambem limpa o FD_CLOEXEC no destino (como o dup).
+    (*(*pcb).fds).entries[newfd].spare &= !FD_CLOEXEC;
     let k = entry.kind as usize;
     if k == FD_SOCKET || k == FD_PTY_MASTER || k == FD_PTY_SLAVE {
         crate::socket::add_ref(entry.sock as usize);

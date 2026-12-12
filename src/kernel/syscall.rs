@@ -1828,10 +1828,12 @@ pub(crate) fn do_socketpair(domain: usize, typ: usize, _proto: usize, fds_addr: 
     if domain != 1 {
         return errno(-97); // EAFNOSUPPORT: so AF_UNIX
     }
-    // So STREAM (e DGRAM, tratado como stream — o socket do kernel
-    // e stream); flags SOCK_NONBLOCK/SOCK_CLOEXEC ignoradas.
+    // STREAM, DGRAM e SEQPACKET (base 1, 2 e 5 — o socket do kernel
+    // e stream; DGRAM/SEQPACKET sao tratados como stream, sem
+    // fronteira de mensagem); flags SOCK_NONBLOCK/SOCK_CLOEXEC
+    // ignoradas.
     let base = typ & 0xFF;
-    if base != 1 && base != 2 {
+    if base != 1 && base != 2 && base != 5 {
         return errno(-22);
     }
     if !user_range_ok(fds_addr, 8) {

@@ -7472,12 +7472,25 @@ pub fn linux_syscall_dispatch(
                 None => return errno(-9),
             };
             match a2 {
-                0 | 1030 => match unsafe { process::fd_dup_min(a1, a3) } {
+                // F_DUPFD (0) limpa o FD_CLOEXEC no fd novo;
+                // F_DUPFD_CLOEXEC (1030) liga o flag (WebKitGTK).
+                0 | 1030 => match unsafe { process::fd_dup_min(a1, a3, a2 == 1030) } {
                     Some(fd) => fd as u64,
                     None => errno(-9),
                 }, // F_DUPFD(_CLOEXEC)
-                1 => 0,                                        // F_GETFD
-                2 => 0,                                        // F_SETFD
+                // F_GETFD: devolve FD_CLOEXEC (1) se ligado, 0 se nao.
+                1 => {
+                    if entry.spare & process::FD_CLOEXEC != 0 {
+                        1
+                    } else {
+                        0
+                    }
+                }
+                // F_SETFD: a3 & 1 liga/desliga o FD_CLOEXEC.
+                2 => {
+                    unsafe { process::fd_set_cloexec(a1, a3 & 1 != 0); }
+                    0
+                }
                 3 => {
                     // F_GETFL: modo de acesso + O_NONBLOCK se setado.
                     let base = match entry.kind as usize {
