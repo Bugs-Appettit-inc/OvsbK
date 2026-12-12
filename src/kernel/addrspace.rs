@@ -55,7 +55,7 @@ use spin::Mutex;
 pub const PAGE_SIZE: usize = 4096;
 const PAGE_MASK: usize = PAGE_SIZE - 1;
 
-/// Base do physmap: PA `p` <-> VA `PHYSMAP_BASE + p` (0..1 GB).
+/// Base do physmap: PA `p` <-> VA `PHYSMAP_BASE + p` (0..2 GB).
 pub const PHYSMAP_BASE: usize = 0xFFFF_8000_0000_0000;
 
 /// CR3 do bootstrap (PML4 montado pelo boot.asm). Guardado no init;
@@ -111,10 +111,16 @@ const MAX_ARENA_BLOCKS: usize = 1024;
 
 // ---- Alocador de frames ----
 
-/// RAM coberta pelo alocador: 1 GB (limite do mapa identidade/physmap).
-const FRAME_RAM_SIZE: usize = 0x4000_0000;
-const FRAME_COUNT: usize = FRAME_RAM_SIZE / PAGE_SIZE; // 262144
-const BITMAP_WORDS: usize = FRAME_COUNT / 64; // 4096
+/// RAM coberta pelo alocador: 2 GB (limite do mapa identidade/physmap).
+/// 1 GB nao bastava: o Surf (~160 MB) + NetworkProcess (~170 MB) +
+/// WebProcess (~180 MB) + desktop, com o fork do g_spawn copiando o
+/// Surf inteiro (COPIA TOTAL, sem COW), esgotavam o pool de 1 GB —
+/// o load do WebProcess falhava no ultimo segmento com free_frames=0
+/// (run11, 2026-12-11). O QEMU do harness ja roda com -m 2048, entao
+/// a RAM existe; o kernel e que nao a usava.
+const FRAME_RAM_SIZE: usize = 0x8000_0000;
+const FRAME_COUNT: usize = FRAME_RAM_SIZE / PAGE_SIZE; // 524288
+const BITMAP_WORDS: usize = FRAME_COUNT / 64; // 8192
 
 struct FrameAlloc {
     /// bit 1 = em uso/reservado, 0 = livre.
@@ -203,7 +209,7 @@ fn mark_free_except(alloc: &mut FrameAlloc, lo: usize, hi: usize, kend: usize) {
 }
 
 /// Inicializa o alocador a partir do mapa de memoria Multiboot2 (tag 6).
-/// Intervalos usaveis: tipo 1, dentro de [1 MB, 1 GB), fora da imagem do
+/// Intervalos usaveis: tipo 1, dentro de [1 MB, 2 GB), fora da imagem do
 /// kernel [0x08000000, kernel_end) e fora da arena de stacks
 /// [0x0E000000, 0x0E200000) (ver `mark_free_except`). Sem tag valida,
 /// cai para o intervalo inteiro (com os mesmos cortes) e avisa no serial.
@@ -231,7 +237,7 @@ pub fn frame_init(mb_info: usize) {
                         let len = unsafe { *(e as *const u64).add(1) } as usize;
                         let ety = unsafe { *(e as *const u32).add(4) };
                         if ety == 1 {
-                            // Intersecta com [1 MB, 1 GB) e corta as
+                            // Intersecta com [1 MB, 2 GB) e corta as
                             // regioes reservadas do kernel (imagem +
                             // arena de stacks — ver mark_free_except).
                             let lo = core::cmp::max(base, 0x10_0000);
@@ -252,7 +258,7 @@ pub fn frame_init(mb_info: usize) {
         }
     }
     if !found {
-        crate::serial_write_str("[ADDRSPACE] sem mapa Multiboot2: assumindo RAM [1MB,1GB)\n");
+        crate::serial_write_str("[ADDRSPACE] sem mapa Multiboot2: assumindo RAM [1MB,2GB)\n");
         mark_free_except(&mut alloc, 0x10_0000, 0x0800_0000, kend);
         mark_free_except(&mut alloc, kend, FRAME_RAM_SIZE, kend);
     }
@@ -345,8 +351,8 @@ pub fn frame_free_count() -> usize {
 }
 
 /// Total de frames da RAM gerenciada (p/ o MemTotal do /proc/meminfo,
-/// Fase 6 item 29). E o FRAME_COUNT fixo (1 GiB) — o kernel assume
-/// `-m 1024` no QEMU (ver elf.rs, ET_DYN); com menos RAM o total
+/// Fase 6 item 29). E o FRAME_COUNT fixo (2 GiB) — o kernel assume
+/// `-m 2048` no QEMU (ver elf.rs, ET_DYN); com menos RAM o total
 /// mente (o alocador nao sabe o tamanho real — sem e820).
 pub fn frame_total_count() -> usize {
     FRAME_COUNT
@@ -422,7 +428,7 @@ fn alloc_table() -> usize {
 
 // ---- Physmap ----
 
-/// Constroi o physmap (PDP + PD com paginas de 2 MB cobrindo 0..1 GB) e
+/// Constroi o physmap (PDP + 2 PDs com paginas de 2 MB cobrindo 0..2 GB) e
 /// instala a entrada PML4[256] no PML4 do bootstrap. Depois disso o
 /// kernel pode acessar qualquer frame via `phys_to_virt`. Deve rodar
 /// antes da criacao do primeiro AddrSpace (e antes de qualquer
@@ -430,7 +436,8 @@ fn alloc_table() -> usize {
 pub fn physmap_init() {
     let pdp_pa = frame_alloc();
     let pd_pa = frame_alloc();
-    if pdp_pa == 0 || pd_pa == 0 {
+    let pd2_pa = frame_alloc();
+    if pdp_pa == 0 || pd_pa == 0 || pd2_pa == 0 {
         crate::serial_write_str("[ADDRSPACE] FALHA: sem frames p/ physmap\n");
         loop {
             unsafe {
@@ -448,10 +455,22 @@ pub fn physmap_init() {
         }
         i += 1;
     }
-    // PDP[0] = PD (supervisor).
+    // PD2: segundo GB (1..2 GB). Os 3 frames (pdp, pd, pd2) estao
+    // abaixo de 1 GB (o alocador entrega os frames mais baixos
+    // primeiro), entao a escrita via VA identidade continua valendo.
+    let pd2 = pd2_pa as *mut u64;
+    let mut i = 0;
+    while i < 512 {
+        unsafe {
+            *pd2.add(i) = ((0x4000_0000 + i * 0x20_0000) as u64) | PTE_KERNEL_2MB;
+        }
+        i += 1;
+    }
+    // PDP[0] = PD, PDP[1] = PD2 (supervisor).
     let pdp = pdp_pa as *mut u64;
     unsafe {
         *pdp.add(0) = (pd_pa as u64) | PTE_TABLE_KERN;
+        *pdp.add(1) = (pd2_pa as u64) | PTE_TABLE_KERN;
     }
     unsafe {
         PHYSMAP_PDP_PA = pdp_pa;
@@ -470,7 +489,7 @@ pub fn physmap_init() {
     // mapeamento nao faulta).
     let probe = unsafe { *(phys_to_virt(0) as *const u64) };
     let _ = probe;
-    crate::serial_write_str("[ADDRSPACE] physmap OK (PML4[256], 1 GB)\n");
+    crate::serial_write_str("[ADDRSPACE] physmap OK (PML4[256], 2 GB)\n");
 }
 
 pub fn physmap_ready() -> bool {
