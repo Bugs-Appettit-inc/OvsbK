@@ -4244,8 +4244,16 @@ fn do_fork_linux_ns(child_stack: Option<usize>, new_uts: bool, new_mount: bool) 
 }
 
 /// clone de thread real (CLONE_VM, ex.: pthread_create): a1=flags,
-/// a2=stack, a3=parent_tidptr, a4=tls, a5=child_tidptr.
-fn do_clone_thread(flags: usize, stack: usize, parent_tidptr: usize, tls: usize, child_tidptr: usize) -> u64 {
+/// a2=stack, a3=parent_tidptr, a4=child_tidptr, a5=tls.
+///
+/// PEGADINHA da ABI x86-64 (man 2 clone): os dois ultimos args do
+/// clone chegam TROCADOS em relacao a ordem "logica" — r10 (a4) e o
+/// child_tidptr e r8 (a5) e o tls (o `__clone` do musl desassemblado
+/// confirma). Tratar a4 como tls fazia o kernel guardar o ponteiro
+/// do TLS como clear_tid: o `__thread_list_lock` do musl nunca era
+/// zerado na morte da thread e a main travava em
+/// pthread_create -> __tl_lock -> __wait, sem nunca criar a RunLoop.
+fn do_clone_thread(flags: usize, stack: usize, parent_tidptr: usize, child_tidptr: usize, tls: usize) -> u64 {
     let frame = unsafe { &*star::user_frame() };
     let ctx = star::user_ret_ctx();
     let st = if stack != 0 { Some(stack) } else { None };
@@ -7298,7 +7306,7 @@ pub fn linux_syscall_dispatch(
             }
         }
         56 => {
-            // clone(flags, stack, parent_tidptr, tls, child_tidptr).
+            // clone(flags, stack, parent_tidptr, child_tidptr, tls).
             // CLONE_VM sem CLONE_VFORK = thread real (pthread_create):
             // implementado (fork_thread) — o ORRA tem um so espaco de
             // endereco, entao a memoria ja e compartilhada; faltam so
