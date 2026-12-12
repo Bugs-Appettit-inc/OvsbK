@@ -3101,6 +3101,16 @@ pub static LINKS: &[(&str, &str)] = &[
     // O alvo nao precisa existir: so o readlink e usado.
     ("/sys/dev/char/226:0/device/subsystem", "../../../../bus/pci"),
     ("/sys/dev/char/226:128/device/subsystem", "../../../../bus/pci"),
+    // WebKitGTK (Frente 1, run10, 2026-12-11): o binario Release foi
+    // construido com DEVELOPER_MODE off e IGNORA o WEBKIT_EXEC_PATH —
+    // procura os processos no caminho compilado
+    // /usr/local/libexec/webkit2gtk-4.1, que nao existe no initramfs.
+    // Os processos vivem no disco (/home/webkit2gtk-4.1). Sem estes
+    // links o Surf morre com "Unable to spawn a new child process:
+    // Failed to spawn ... WebKitNetworkProcess (No such file or
+    // directory)" (ver /home/surf-stderr.log da run10) e segfaulta.
+    ("/usr/local/libexec/webkit2gtk-4.1/WebKitWebProcess", "/home/webkit2gtk-4.1/WebKitWebProcess"),
+    ("/usr/local/libexec/webkit2gtk-4.1/WebKitNetworkProcess", "/home/webkit2gtk-4.1/WebKitNetworkProcess"),
 ];
 
 /// Procura um arquivo pelo caminho exato. Retorna os bytes ou None.
