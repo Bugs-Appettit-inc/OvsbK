@@ -162,9 +162,11 @@ fn vaddr_ok(va: u64) -> bool {
     // estatico); os ELFs do ORRA usam 0x02000000+. Abaixo de 4 MB
     // fica o legado/BIOS (0..1 MB) — nunca carregar la. Exclui as
     // arenas (stacks/mmap 0x04000000..0x08000000) e o kernel INTEIRO
-    // (0x08000000..0x10000000: imagem + heap + arena de stacks de
-    // kernel 0x0E000000 — o limite antigo, 0x09000000, deixava a arena
-    // carregavel por um ELF e o `map_page` a sobrescrevia; item 7).
+    // (0x08000000..0x10000000: imagem + heap; a arena de stacks de
+    // kernel 0x18000000 tem exclusao propria abaixo — o limite antigo,
+    // 0x09000000, deixava a arena carregavel por um ELF e o `map_page`
+    // a sobrescrevia; item 7). A arena era 0x0E000000 ate 2026-12-13
+    // (ver docs/i915-layout-fix.md).
     // Exclui tambem as janelas MMIO 0x3F800000..0x40000000 (xHCI idx
     // 508/509, virtio-gpu idx 510/511 — ver `is_kernel_pd_index` em
     // addrspace.rs): um PT_LOAD la nao falha no `map_page` — o
@@ -176,6 +178,7 @@ fn vaddr_ok(va: u64) -> bool {
         && va < 0x4000_0000
         && !(0x0400_0000..0x0800_0000).contains(&va)
         && !(0x0800_0000..0x1000_0000).contains(&va)
+        && !(0x1800_0000..0x1820_0000).contains(&va)
         && !(0x3F80_0000..0x4000_0000).contains(&va)
 }
 
@@ -219,6 +222,20 @@ pub fn dyn_slot_alloc() -> Option<u64> {
         for i in 0..ET_DYN_SLOT_COUNT {
             let base = ET_DYN_PROG_BASE + (i as u64) * ET_DYN_SLOT_SIZE;
             if base == ET_DYN_INTERP_BASE {
+                continue;
+            }
+            // Slot 4 (0x18000000) e a arena de stacks de kernel
+            // (crate::process::KERNEL_STACK_ARENA, movida de
+            // 0x0E000000 em 2026-12-13 — docs/i915-layout-fix.md).
+            // Um ET_DYN carregado aqui teria o 1o PT_LOAD em cima
+            // da arena e o `vaddr_ok` (que a exclui) falhava o load
+            // — o /bin/busybox morria em `[LOAD] vaddr fail
+            // vaddr=0x18000000` no 1o boot com o fix. Pular o slot
+            // inteiro (23 slots uteis): a arena ocupa so os
+            // primeiros 2 MB dele, mas o loader mapeia o binario a
+            // partir da base do slot. O `vaddr_ok` continua
+            // excluindo a arena como defesa em profundidade.
+            if base == crate::process::KERNEL_STACK_ARENA as u64 {
                 continue;
             }
             if ET_DYN_SLOTS[i] == 0 {
@@ -612,12 +629,13 @@ fn load_segments(src: &ElfSource, base: u64, space: *mut crate::addrspace::AddrS
             if memsz > filesz {
                 // Guarda (crash xstart 2026-12-04): o zeramento do BSS
                 // nao pode alcancar a arena de stacks de kernel
-                // (0x0E000000..0x0E080000) — senao o frame de retorno
+                // (0x18000000..0x18080000) — senao o frame de retorno
                 // da syscall de um processo e destruido e o `iretq`
-                // pula p/ 0. (A arena era 0x07000000 antes de 2026-12-04.)
+                // pula p/ 0. (A arena era 0x07000000 antes de 2026-12-04
+                // e 0x0E000000 ate 2026-12-13.)
                 let zaddr = (vaddr as usize) + filesz;
                 let zsize = memsz - filesz;
-                if zsize != 0 && zaddr < 0x0E08_0000 && zaddr + zsize > 0x0E00_0000 {
+                if zsize != 0 && zaddr < 0x1808_0000 && zaddr + zsize > 0x1800_0000 {
                     crate::serial_write_str("ZERO-OVERLAP elf-bss addr=0x");
                     crate::serial_write_hex(zaddr);
                     crate::serial_write_str(" size=0x");

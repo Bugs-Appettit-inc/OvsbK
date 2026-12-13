@@ -3910,7 +3910,7 @@ pub extern "C" fn isr_default(frame: *mut Frame) {
         }
     }
     // Transbordo de stack de kernel (item 7 do roadmap): #PF em Ring 0
-    // numa pagina de guarda da arena de stacks (0x0E000000, slots de
+    // numa pagina de guarda da arena de stacks (0x18000000, slots de
     // 12 KB). Sem este banner, a falta pareceria um EXC vec=14 qualquer
     // e o culpado nao apareceria. O handler roda na stack IST1, entao o
     // diagnostico sai mesmo com a stack do processo cheia. O halt no fim

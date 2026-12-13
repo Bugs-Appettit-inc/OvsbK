@@ -177,7 +177,7 @@ fn mark_free(alloc: &mut FrameAlloc, base: usize, len: usize) {
 
 /// Marca [lo, hi) como livre, exceto as regioes reservadas do kernel:
 /// a imagem [0x08000000, kend) e a arena de stacks de kernel
-/// [0x0E000000, 0x0E200000). (A heap esta dentro da imagem.) A arena
+/// [0x18000000, 0x18200000). (A heap esta dentro da imagem.) A arena
 /// de stacks e mapeada identidade pelo bootstrap (VA == PA, paginas
 /// de 2 MB — ver `is_kernel_pd_index`): sem o corte, o alocador
 /// entregava frames da arena como paginas de usuario e a copia do
@@ -185,10 +185,11 @@ fn mark_free(alloc: &mut FrameAlloc, base: usize, len: usize) {
 /// (FRAME-CORRUPT, bug 2026-12-06: pid 6 apos o xkbcomp, frame
 /// [0x8001365, 0, 0x400c938, 0x246, 0x63020a] virando
 /// [0x8000000, 0, 0, 0, 0] — o alocador tinha chegado a 0x0E000000
-/// depois de ~148 MB alocados).
+/// depois de ~148 MB alocados; a arena era 0x0E000000 na epoca, foi
+/// para 0x18000000 em 2026-12-13, ver docs/i915-layout-fix.md).
 fn mark_free_except(alloc: &mut FrameAlloc, lo: usize, hi: usize, kend: usize) {
-    const STACK_LO: usize = 0x0E00_0000;
-    const STACK_HI: usize = 0x0E20_0000;
+    const STACK_LO: usize = 0x1800_0000;
+    const STACK_HI: usize = 0x1820_0000;
     let mut cur = lo;
     // Intervalos reservados, em ordem crescente.
     let reserved = [(0x0800_0000usize, kend), (STACK_LO, STACK_HI)];
@@ -211,7 +212,7 @@ fn mark_free_except(alloc: &mut FrameAlloc, lo: usize, hi: usize, kend: usize) {
 /// Inicializa o alocador a partir do mapa de memoria Multiboot2 (tag 6).
 /// Intervalos usaveis: tipo 1, dentro de [1 MB, 2 GB), fora da imagem do
 /// kernel [0x08000000, kernel_end) e fora da arena de stacks
-/// [0x0E000000, 0x0E200000) (ver `mark_free_except`). Sem tag valida,
+/// [0x18000000, 0x18200000) (ver `mark_free_except`). Sem tag valida,
 /// cai para o intervalo inteiro (com os mesmos cortes) e avisa no serial.
 pub fn frame_init(mb_info: usize) {
     let mut alloc = FRAMES.lock();
@@ -510,26 +511,26 @@ fn pt_index(va: usize) -> usize {
     (va >> 12) & 0x1FF
 }
 
-/// PD idx da arena de stacks de kernel (0x0E000000, 2 MB): em vez de
+/// PD idx da arena de stacks de kernel (0x18000000, 2 MB): em vez de
 /// copiar a pagina de 2 MB do bootstrap (como os outros indices do
 /// kernel), o `addrspace_new` monta uma PT com paginas de guarda nao
 /// mapeadas (item 7 do roadmap).
-const KSTACK_PD_IDX: usize = 112;
+const KSTACK_PD_IDX: usize = 192;
 
 /// Regioes de 2 MB do PD baixo que pertencem ao kernel (copiadas do PD do
 /// bootstrap com o bit USER limpo): 0..4 MB (low mem), 0x08000000..0x09000000
 /// (imagem do kernel + heap — mesma exclusao do `vaddr_ok` do elf.rs),
-/// 0x0E200000.. (RAM livre apos a arena) e 0x3FC00000.. (janela MMIO).
-/// A arena de stacks (idx 112, 0x0E000000) NAO esta aqui: ela vira uma
+/// 0x18200000.. (RAM livre apos a arena) e 0x3FC00000.. (janela MMIO).
+/// A arena de stacks (idx 192, 0x18000000) NAO esta aqui: ela vira uma
 /// PT propria no `addrspace_new` (guardas nao mapeadas).
 fn is_kernel_pd_index(idx: usize) -> bool {
     // Metade do kernel (copiada do PD do bootstrap, USER limpo):
     // idx 1 = low mem (2..4 MB); 64..127 = imagem do kernel
     // (0x08000000..0x10000000 — .text/.rodata com o initramfs de ~70 MB,
-    // .bss, heap 0x0C942000..0x0CA42000) + RAM livre (idx 113..127, apos
-    // a arena); 508,509 = janela MMIO do xHCI (0x3F800000, item 17);
+    // .bss, heap 0x0C942000..0x0CA42000) + RAM livre (idx 113..127);
+    // 508,509 = janela MMIO do xHCI (0x3F800000, item 17);
     // 510,511 = janela MMIO do virtio-gpu (0x3FC00000).
-    // idx 112 (arena de stacks, 0x0E000000) NAO entra aqui — vira PT
+    // idx 192 (arena de stacks, 0x18000000) NAO entra aqui — vira PT
     // propria no `addrspace_new` (guardas nao mapeadas, item 7).
     // idx 0 (0..2 MB) e USUARIO: o Xfbdev tem base 0x400000 (o loader
     // mapeia os segmentos dele como PTs — ver load_segments). O resto
@@ -655,7 +656,7 @@ pub fn virt_to_phys(va: usize) -> Option<usize> {
 /// USER ligado). Paginas do kernel (imagem, heap, stacks, .data) NAO
 /// contam: o `user_range_ok` usa isto p/ validar buffers de syscall,
 /// e sem o bit USER um programa de usuario passava um endereco do
-/// kernel (ex.: 0x0E000000, arena de stacks) como buffer e o kernel
+/// kernel (ex.: 0x18000000, arena de stacks) como buffer e o kernel
 /// lia/escrevia la — buraco fechado no item 7 do roadmap. (O
 /// `lookup_va`/`virt_to_phys` continuam sem o filtro: o kernel precisa
 /// resolver enderecos proprios p/ DMA.)
@@ -744,7 +745,7 @@ impl AddrSpace {
 
     /// Mapeia UMA pagina (4 KB) em `va` -> `pa` com `flags`. False se a
     /// regiao for de kernel (pagina de 2 MB) ou sem memoria p/ a PT.
-    /// A arena de stacks de kernel [0x0E000000, 0x0E200000) e recusada
+    /// A arena de stacks de kernel [0x18000000, 0x18200000) e recusada
     /// de proposito: sem isso, um `map_anon`/`load_segments` com VA
     /// errado sobrescrevia as pilhas do kernel — antes, a pagina de
     /// 2 MB da arena bloqueava por acidente (`pt_for` devolvia 0);

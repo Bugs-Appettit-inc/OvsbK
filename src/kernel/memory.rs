@@ -182,18 +182,22 @@ impl Inner {
         self.heap_bottom = bottom;
         self.heap_top = top;
         self.used_bytes = 0;
-        // A arena de stacks de kernel (0x0E000000-0x0E200000, 2 MB)
-        // fica DENTRO da faixa do heap (96 MB, item 21): se o heap
-        // fosse um bloco livre so, o alocador entregaria buffers que
-        // atravessam a arena — e a primeira alocacao grande (o Vec
-        // de 2 MB do read_vfs_file no execve do busybox extraido
-        // pelo dpkg-deb, item 22) escrevia por cima da pagina de
+        // A arena de stacks de kernel (0x18000000-0x18200000, 2 MB)
+        // fica ACIMA da faixa do heap (96 MB, item 21) desde
+        // 2026-12-13 (antes era 0x0E000000, dentro do heap); se um dia
+        // o heap crescer ate cobri-la, o `if` abaixo divide o heap em
+        // DOIS blocos livres, com a arena fora. Sem a divisao, o
+        // alocador entregaria buffers que atravessam a arena — e a
+        // primeira alocacao grande (o Vec de 2 MB do read_vfs_file no
+        // execve do busybox extraido pelo dpkg-deb, item 22) escrevia
+        // por cima da pagina de
         // guarda nao-mapeada do slot 0 e faultava (#PF em memcpy,
-        // KSTACK-OVERFLOW com cr2=0xe000000, pid 82). O heap aqui
-        // nasce como DOIS blocos livres, com a arena fora: antes
-        // dela e depois dela. A lista livre e ordenada por endereco
-        // (a coalescencia depende disso), entao o bloco de baixo
-        // aponta p/ o de cima.
+        // KSTACK-OVERFLOW com cr2=0xe000000, pid 82). Hoje a arena
+        // esta fora do heap e ele nasce como UM bloco livre; se um
+        // dia o heap crescer ate cobri-la, nasce como DOIS blocos
+        // livres, com a arena fora: antes dela e depois dela. A lista
+        // livre e ordenada por endereco (a coalescencia depende
+        // disso), entao o bloco de baixo aponta p/ o de cima.
         let arena_lo = crate::process::KERNEL_STACK_ARENA;
         let arena_hi = crate::process::KERNEL_STACK_ARENA_END;
         if arena_lo > bottom && arena_hi < top {

@@ -414,7 +414,7 @@ pub struct PCB {
     /// fd 9 em vez de 7, de 2026-12-04, nao existe mais: nao ha mais
     /// memoria compartilhada implicita entre pai e filho).
     pub addrspace: *mut crate::addrspace::AddrSpace,
-    /// Topo da stack de kernel propria do processo (arena 0x0E000000,
+    /// Topo da stack de kernel propria do processo (arena 0x18000000,
     /// 8 KB). Cada processo user tem a sua: sem isso, dois processos
     /// user em syscall colidiriam na mesma TSS rsp0 (Fase 5).
     pub kernel_stack_top: usize,
@@ -772,15 +772,23 @@ pub unsafe fn maybe_resched() {
 /// arena global (NEXT_USER_STACK) com uma stack por processo em VAs
 /// diferentes — com espacos separados, a stack fica no MESMO VA em
 /// todos os processos (o conteudo e que e privado). Arena de stacks de
-/// kernel: 0x0E000000, slot de 20 KB (4 KB de guarda NAO MAPEADA +
+/// kernel: 0x18000000, slot de 20 KB (4 KB de guarda NAO MAPEADA +
 /// 16 KB de stack — item 7 do roadmap, alargado em 2026-12-08: a stack
 /// de 8 KB nao cabia o caminho do execve de binario dinamico
 /// (dispatch 3256B + do_execve_linux 1320B + execve_load 1432B +
 /// elf::load 2184B + load_segments 696B ≈ 8,9 KB > 8 KB — o kernel
 /// parava com KSTACK-OVERFLOW no 1o execve dinamico, syslogd ou
 /// xstart, e o desktop nunca subia); 104 slots cabem em
-/// 0x0E000000-0x0E200000.
-pub const KERNEL_STACK_ARENA: usize = 0x0E00_0000;
+/// 0x18000000-0x18200000.
+/// A arena era 0x0E000000 (2026-12-04, ~15 MB de folga p/ o kernel);
+/// em 2026-12-13 o BSS cresceu (initramfs + rede + i915) e o
+/// SCANOUT_PIXELS (BSS, 9,3 MB) passou a cobrir a arena — o padrao
+/// de teste do VESA escrevia por cima do canario do PID 1 e o boot
+/// morria em KSTACK-CANARY. A arena foi para 0x18000000, acima do
+/// heap de 96 MB (que hoje termina ~0x14700000), com o assert de
+/// link-time `__bss_end <= 0x18000000` em linker.ld p/ o BSS nunca
+/// mais alcanca-la. Ver docs/i915-layout-fix.md.
+pub const KERNEL_STACK_ARENA: usize = 0x1800_0000;
 /// Tamanho do slot de stack de kernel: guarda (4 KB) + stack (16 KB).
 pub const KERNEL_STACK_ARENA_SIZE: usize = 0x5000;
 /// Pagina de guarda no inicio de cada slot: NAO MAPEADA (ver
@@ -800,10 +808,12 @@ pub const KERNEL_STACK_SIZE: usize = 0x4000;
 /// onde o frame-snap do scheduler pega.
 pub const KSTACK_CANARY: u64 = 0x4B535441434B5F47; // "KSTACK_G"
 /// Fim da arena de stacks de kernel (2 MB = 104 slots de 20 KB). Acima
-/// daqui comeca RAM livre do alocador de frames — entregar stacks alem
-/// disso corromperia frames de usuario (o bump sem teto era o bug:
+/// daqui volta a ser RAM livre do alocador de frames — entregar stacks
+/// alem disso corromperia frames de usuario (o bump sem teto era o bug:
 /// apos 256 processos criados, a proxima stack invadia a RAM livre).
-pub const KERNEL_STACK_ARENA_END: usize = 0x0E20_0000;
+/// Abaixo da arena fica RAM livre tambem (entre o fim da imagem do
+/// kernel e 0x18000000); o alocador corta a arena no `mark_free_except`.
+pub const KERNEL_STACK_ARENA_END: usize = 0x1820_0000;
 /// Numero de slots na arena (2 MB / 20 KB).
 pub const KERNEL_STACK_SLOTS: usize =
     (KERNEL_STACK_ARENA_END - KERNEL_STACK_ARENA) / KERNEL_STACK_ARENA_SIZE;
