@@ -8291,7 +8291,11 @@ pub fn linux_syscall_dispatch(
         }
         165 => {
             // mount(source, target, fstype, flags, data). So ext2 em
-            // /home, a partir de /dev/vda (Fase 3 item 12).
+            // /home, a partir de /dev/vda (Fase 3 item 12) ou do
+            // primeiro pendrive /dev/usbblk (Fase 11: o kernel le o
+            // MBR e monta a particao de dados OVSB-DATA). Nenhuma
+            // outra origem e aceita — persistencia SO no pendrive,
+            // nunca no disco interno (que nem existe no kernel).
             let (source_owned, sn) = match user_path_owned(a1) {
                 Some(v) => v,
                 None => return errno(-14),
@@ -8322,16 +8326,16 @@ pub fn linux_syscall_dispatch(
             if target != "/home" {
                 return errno(-2); // ENOENT: so /home e ponto de montagem
             }
-            if source != "/dev/vda" {
-                return errno(-19); // ENODEV: so /dev/vda tem ext2
+            if source != "/dev/vda" && source != "/dev/usbblk" {
+                return errno(-19); // ENODEV: so /dev/vda e /dev/usbblk tem ext2
             }
             // Fase 8 item 34: montar exige CAP_SYS_ADMIN e vale
             // so no namespace de montagem atual (o ext2 real so
-            // monta na primeira vez — ver namespaces::mount_home).
+            // monta na primeira vez — ver namespaces::mount_home_dev).
             if !crate::caps::capable(crate::caps::CAP_SYS_ADMIN) {
                 return errno(-1);
             }
-            match crate::namespaces::mount_home() {
+            match crate::namespaces::mount_home_dev(source) {
                 0 => 0,
                 e => errno(e as i64),
             }

@@ -410,6 +410,7 @@ struct UsbDev {
     hid: bool, // HID boot protocol (teclado OU mouse) com int IN
     hid_mouse: bool, // o HID e mouse (proto 2); senao teclado (proto 1)
     mass_storage: bool, // BOT (classe 8, sub 6, proto 0x50)
+    ms_iface: u8, // numero da interface BOT (p/ o Mass Storage Reset)
     bulk_out_ep: u8, // endereco do bulk OUT (ex.: 0x01)
     bulk_in_ep: u8, // endereco do bulk IN (ex.: 0x82)
     bulk_out_mps: u16,
@@ -435,6 +436,7 @@ static mut DEVICES: [UsbDev; MAX_DEVICES] = [UsbDev {
     hid: false,
     hid_mouse: false,
     mass_storage: false,
+    ms_iface: 0,
     bulk_out_ep: 0,
     bulk_in_ep: 0,
     bulk_out_mps: 0,
@@ -779,7 +781,25 @@ fn ring_init_link(base: *mut Trb, size: usize) {
 /// Dump do estado do HC + aneis (diagnostico de timeout).
 fn dump_state() {
     unsafe {
-        serial_write_str("[USB] dump usbcmd=0x");
+        serial_write_str("[USB] dump mmio=0x");
+        log_hex(MMIO as u64);
+        serial_write_str(" op=0x");
+        log_hex(OP_BASE as u64);
+        serial_write_str(" rt=0x");
+        log_hex(RT_BASE as u64);
+        serial_write_str(" db=0x");
+        log_hex(DB_BASE as u64);
+        serial_write_str(" cr3=0x");
+        log_hex(crate::addrspace::read_cr3() as u64);
+        serial_write_str(" v2p(mmio)=");
+        match crate::addrspace::virt_to_phys(MMIO) {
+            Some(pa) => {
+                serial_write_str("0x");
+                log_hex(pa as u64);
+            }
+            None => serial_write_str("None"),
+        }
+        serial_write_str("\n[USB] dump usbcmd=0x");
         log_hex(mmio_r32(OP_BASE, OP_USBCMD) as u64);
         serial_write_str(" usbsts=0x");
         log_hex(mmio_r32(OP_BASE, OP_USBSTS) as u64);
@@ -805,7 +825,27 @@ fn dump_state() {
             log_hex(t.ctrl as u64);
             serial_write_str(")");
         }
-        serial_write_str("\n");
+        serial_write_str("\n[USB] evt_next@cons=");
+        serial_write_num(EVT_CONS);
+        serial_write_str(":");
+        let nt = core::ptr::read_volatile(base.add(EVT_CONS));
+        serial_write_str(" (");
+        log_hex(nt.param);
+        serial_write_str(",");
+        log_hex(nt.status as u64);
+        serial_write_str(",");
+        log_hex(nt.ctrl as u64);
+        serial_write_str(")\n");
+        // CBW TRB do anel bulk OUT do slot 1 (idx 3 = 4a transferencia)
+        let ob = core::ptr::addr_of!(BULK_OUT_RING).cast::<Trb>();
+        let cb = core::ptr::read_volatile(ob.add(3));
+        serial_write_str("[USB] out_trb[3]: (");
+        log_hex(cb.param);
+        serial_write_str(",");
+        log_hex(cb.status as u64);
+        serial_write_str(",");
+        log_hex(cb.ctrl as u64);
+        serial_write_str(")\n");
     }
 }
 
@@ -1087,15 +1127,25 @@ fn cmd_exec(trb_type: u32, param: u64, slot: u32) -> (u32, u32) {
     let pa = cmd_post(trb_type, param, slot);
     doorbell(0, 0);
     // Espera o Command Completion Event (teto de spins — ver
-    // wait_for: now_ms() nao anda no init).
-    for _ in 0..5_000_000u32 {
+    // wait_for: now_ms() nao anda no init). Cede a CPU so a cada
+    // 1024 polls: o waiter mesmo drena o event ring, e o kpoll nao
+    // faz trabalho xHCI enquanto o guard esta segurado — ceder a
+    // cada poll e puro overhead e sob TCG 5M de scheduler() viravam
+    // ~5 min de timeout. O teto e 50M de polls (~30 s de parede):
+    // curto demais (5M, ~3 s) disparava espurio sob carga no host
+    // (o main loop do QEMU atrasa e o BOT envenena — ver
+    // bulk_transfer), e longo demais trava o boot se o stick
+    // estiver morto de verdade (o init tenta 10x).
+    for i in 0..50_000_000u32 {
         poll_events_locked();
         unsafe {
             if LAST_CCE_PA == pa {
                 return (LAST_CCE_CODE, LAST_CCE_SLOT);
             }
         }
-        yield_or_spin();
+        if i & 1023 == 0 {
+            yield_or_spin();
+        }
     }
     serial_write_str("[USB] cmd timeout tipo=");
     serial_write_num(trb_type as usize);
@@ -1432,7 +1482,15 @@ fn bulk_transfer(slot: u32, ep_addr: u8, buf_pa: u64, len: usize) -> Result<usiz
     }
     doorbell(slot as usize, dci as u32);
     // Espera o Transfer Event do nosso TRB (LAST_XFER_PA == pa).
-    for _ in 0..5_000_000u32 {
+    // Cede a CPU so a cada 1024 polls (ver cmd_exec): ceder a cada
+    // poll fazia o timeout de 5M custar ~5 min sob TCG. O teto e
+    // 50M de polls (~30 s): um timeout espurio (HC lento sob carga)
+    // envenena o BOT — o CBW ja foi aceito, o driver desiste e o
+    // proximo CBW chega com o device no meio do comando anterior,
+    // e dai em diante TUDO timeout (visto na run 5: 1 timeout no
+    // data-IN e depois 8 CBWs seguidos falhando). 30 s cobre o
+    // pior atraso visto no host (QMP sem resposta por ~10 s).
+    for i in 0..50_000_000u32 {
         poll_events_locked();
         unsafe {
             if LAST_XFER_PA == pa {
@@ -1445,13 +1503,30 @@ fn bulk_transfer(slot: u32, ep_addr: u8, buf_pa: u64, len: usize) -> Result<usiz
                 return Err(-(LAST_XFER_CODE as i32));
             }
         }
-        yield_or_spin();
+        if i & 1023 == 0 {
+            yield_or_spin();
+        }
     }
     serial_write_str("[USB] bulk timeout slot=");
     serial_write_num(slot as usize);
     serial_write_str(" ep=0x");
     log_hex(ep_addr as u64);
+    serial_write_str(" pa=0x");
+    log_hex(pa);
+    serial_write_str(" last_xfer=0x");
+    unsafe {
+        log_hex(LAST_XFER_PA);
+    }
+    serial_write_str(" out_prod=");
+    serial_write_num(unsafe { BULK_OUT_PROD[si] });
+    serial_write_str(" out_cyc=");
+    serial_write_num(unsafe { BULK_OUT_CYCLE[si] as usize });
+    serial_write_str(" in_prod=");
+    serial_write_num(unsafe { BULK_IN_PROD[si] });
+    serial_write_str(" in_cyc=");
+    serial_write_num(unsafe { BULK_IN_CYCLE[si] as usize });
     serial_write_str("\n");
+    dump_state();
     Err(-110) // ETIMEDOUT
 }
 
@@ -1464,7 +1539,59 @@ fn bulk_transfer(slot: u32, ep_addr: u8, buf_pa: u64, len: usize) -> Result<usiz
 /// de 8 em 8, INQUIRY/CAPACITY sao pequenos). Devolve os bytes do
 /// data stage ou -errno (EIO se o CSW vier com status != 0,
 /// assinatura ou tag errada).
+/// Um comando BOT completo (CBW + data + CSW). Se falhar no meio,
+/// recupera a sessao antes de devolver o erro: sem o reset, um
+/// unico timeout (HC lento sob carga) envenena o BOT — o device
+/// fica esperando o resto do comando e o proximo CBW chega fora de
+/// sincronia, e dai em diante TUDO timeout (cascata vista na run 2
+/// do teste do pendrive). Com o reset, a proxima tentativa (o init
+/// tenta o mount 10x) comeca de um estado conhecido.
 fn bot_transfer(slot: u32, cdb: &[u8], data: *mut u8, data_len: usize, dir_in: bool) -> Result<usize, i32> {
+    match bot_transfer_once(slot, cdb, data, data_len, dir_in) {
+        Ok(n) => Ok(n),
+        Err(e) => {
+            bot_reset(slot);
+            Err(e)
+        }
+    }
+}
+
+/// Recupera o BOT apos um comando falhar no meio: Bulk-Only Mass
+/// Storage Reset (classe, bRequest 0xFF, wIndex = interface BOT) +
+/// Clear Feature (ENDPOINT_HALT) nos dois bulk endpoints. Best
+/// effort: os erros sao ignorados (o chamador ja vai devolver o
+/// erro original do comando). Chamar com o guard segurado (como
+/// o bot_transfer); usa EP0, que nao depende do estado dos aneis
+/// bulk. O TRB do comando falho pode completar depois (stale) —
+/// inofensivo: o proximo bulk_transfer espera outro `pa`.
+fn bot_reset(slot: u32) {
+    let si = (slot - 1) as usize;
+    let (iface, out_ep, in_ep) = unsafe {
+        (
+            DEVICES[si].ms_iface,
+            DEVICES[si].bulk_out_ep,
+            DEVICES[si].bulk_in_ep,
+        )
+    };
+    serial_write_str("[USB] BOT reset slot=");
+    serial_write_num(slot as usize);
+    serial_write_str("\n");
+    // Mass Storage Reset: bmRequestType 0x21 (classe, interface,
+    // host->device), bRequest 0xFF, wValue 0, wIndex iface.
+    let setup: [u8; 8] = [0x21, 0xFF, 0, 0, iface, 0, 0, 0];
+    let _ = ctrl_transfer(slot, setup, 0, 0, false);
+    // Clear Feature ENDPOINT_HALT (bRequest 0x01, wValue 0) nos
+    // dois endpoints: bmRequestType 0x02 (padrao, endpoint).
+    for ep in [out_ep, in_ep] {
+        if ep == 0 {
+            continue;
+        }
+        let setup: [u8; 8] = [0x02, 0x01, 0, 0, ep, 0, 0, 0];
+        let _ = ctrl_transfer(slot, setup, 0, 0, false);
+    }
+}
+
+fn bot_transfer_once(slot: u32, cdb: &[u8], data: *mut u8, data_len: usize, dir_in: bool) -> Result<usize, i32> {
     let si = (slot - 1) as usize;
     let (out_ep, in_ep) = unsafe {
         (
@@ -1851,6 +1978,59 @@ pub fn usbblk_write_user(byte_off: u64, user_buf: usize, nbytes: usize) -> Resul
     Ok(done)
 }
 
+// --- API de setores p/ o kernel (Fase 11: ext2 no pendrive) ---
+
+/// Le `nsec` setores a partir de `lba` p/ o buffer DO KERNEL `dst`
+/// (mesmo contrato do block::read_sectors; usado pelo ext2 quando o
+/// backend e o usbblk). Com o guard segurado. 0 ou -errno.
+pub fn usbblk_read_sectors(lba: u64, nsec: u32, dst: *mut u8) -> i32 {
+    if !usbblk_ready() {
+        return -19; // ENODEV
+    }
+    if dst.is_null() {
+        return -22; // EINVAL
+    }
+    let _g = XhciGuard::acquire();
+    usbblk_read_sectors_locked(lba, nsec, dst)
+}
+
+/// Escreve `nsec` setores a partir de `lba` do buffer DO KERNEL
+/// `src` (mesmo contrato do block::write_sectors). 0 ou -errno.
+pub fn usbblk_write_sectors(lba: u64, nsec: u32, src: *const u8) -> i32 {
+    if !usbblk_ready() {
+        return -19; // ENODEV
+    }
+    if src.is_null() {
+        return -22; // EINVAL
+    }
+    let _g = XhciGuard::acquire();
+    usbblk_write_sectors_locked(lba, nsec, src)
+}
+
+/// SCSI SYNCHRONIZE CACHE(10) (0x35): pede ao pendrive p/ descarregar
+/// o cache de escrita no flash. Sem data stage.
+fn scsi_synchronize_cache(slot: u32) -> Result<(), i32> {
+    let cdb: [u8; 10] = [0x35, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    bot_transfer(slot, &cdb, core::ptr::null_mut(), 0, true).map(|_| ())
+}
+
+/// SYNCHRONIZE CACHE no pendrive (flush do cache de escrita).
+/// 0 ou -errno (ENODEV sem pendrive, EIO se o device recusar).
+/// Best-effort: nem todo pendrive implementa o comando (alguns
+/// devolvem CHECK CONDITION) — o chamador (block::flush) trata a
+/// falha como aviso, nao erro.
+pub fn usbblk_sync() -> i32 {
+    let slot = unsafe { USBBLK_SLOT };
+    if slot == 0 {
+        return -19; // ENODEV
+    }
+    let _g = XhciGuard::acquire();
+    match scsi_synchronize_cache(slot) {
+        Ok(()) => 0,
+        Err(e) => e,
+    }
+}
+
 // --- Enumeracao ---
 
 /// Le um byte do CTRL_BUF do slot.
@@ -2010,6 +2190,7 @@ fn enumerate_port(port: usize) -> u32 {
     let mut off = 9usize;
     let mut cur_hid_proto: u8 = 0; // 0 = nao-HID, 1 = teclado, 2 = mouse
     let mut cur_ms = false; // interface atual e mass storage BOT
+    let mut ms_iface: u8 = 0; // numero da interface BOT (p/ o reset)
     while off + 2 < total_len {
         let len = ctrl_byte(si, off) as usize;
         let dtype = ctrl_byte(si, off + 1);
@@ -2030,6 +2211,9 @@ fn enumerate_port(port: usize) -> u32 {
                 0
             };
             cur_ms = cls == 8 && sub == 6 && proto == 0x50;
+            if cur_ms {
+                ms_iface = ctrl_byte(si, off + 2); // bInterfaceNumber
+            }
         } else if dtype == 5 && len >= 7 {
             // Endpoint: interrupt IN (HID) ou bulk OUT/IN (BOT).
             let addr = ctrl_byte(si, off + 2);
@@ -2077,6 +2261,7 @@ fn enumerate_port(port: usize) -> u32 {
             hid,
             hid_mouse,
             mass_storage,
+            ms_iface,
             bulk_out_ep,
             bulk_in_ep,
             bulk_out_mps,

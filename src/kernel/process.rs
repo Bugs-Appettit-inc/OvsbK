@@ -1144,6 +1144,23 @@ pub fn pgid_alive(pgid: usize) -> bool {
     false
 }
 
+/// Aplica `f` ao AddrSpace de cada PCB vivo (threads de kernel tem
+/// addrspace nulo e sao puladas). Usado por `addrspace::sync_mmio_windows`
+/// (propagar janelas MMIO instaladas depois do spawn). Sem travas:
+/// chamar so com o escalonador parado ou com a lista estavel.
+pub fn for_each_addrspace(mut f: impl FnMut(*mut crate::addrspace::AddrSpace)) {
+    unsafe {
+        let mut p = PROCESS_LIST;
+        while !p.is_null() {
+            let sp = (*p).addrspace;
+            if !sp.is_null() {
+                f(sp);
+            }
+            p = (*p).next;
+        }
+    }
+}
+
 /// Define o PID atual (usado antes de `enter_userland`).
 pub fn set_current_pid(pid: usize) {
     unsafe {

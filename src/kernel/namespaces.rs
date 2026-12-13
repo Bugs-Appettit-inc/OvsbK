@@ -375,7 +375,25 @@ pub fn home_mounted() -> bool {
 
 /// mount(2) de /home no namespace atual. -16 (EBUSY) se ja montado
 /// neste namespace; o erro do ext2::mount() se o disco falhar.
+/// (Wrapper de compat: monta do /dev/vda, como antes da Fase 11.)
 pub fn mount_home() -> i32 {
+    mount_home_dev("/dev/vda")
+}
+
+/// mount(2) de /home a partir de `source` no namespace atual.
+/// Origens aceitas (regra de seguranca da Fase 11 — persistencia SO
+/// no pendrive, nunca no disco interno, que nem existe no kernel):
+///   - "/dev/vda": disco virtio-blk do QEMU (offset 0);
+///   - "/dev/usbblk": primeiro pendrive — o kernel le o MBR, acha a
+///     particao de dados (label OVSB-DATA, ou a primeira 0x83) e monta
+///     o ext2 dela (o offset da particao e somado a cada LBA).
+/// Qualquer outra origem volta -19 (ENODEV) — o filtro final vive na
+/// syscall 165, aqui e defesa em profundidade.
+/// Se o /home ja estiver montado de outra origem, volta -16 (EBUSY):
+/// o STATE do ext2 e global e unico, nao da p/ ter dois /home.
+/// Se o mount falhar, o backend volta p/ virtio-blk p/ nao
+/// contaminar a proxima tentativa.
+pub fn mount_home_dev(source: &str) -> i32 {
     ensure_init();
     let id = current_mount();
     if id >= MAX_NS {
@@ -388,11 +406,33 @@ pub fn mount_home() -> i32 {
         if MOUNT_TABLE[id].home_mounted {
             return -16; // EBUSY
         }
-        if !crate::ext2::mounted_global() {
-            let r = crate::ext2::mount();
-            if r != 0 {
-                return r;
+        if crate::ext2::mounted_global() {
+            // Ja montado (outro namespace montou antes): so
+            // compartilha se for a mesma origem.
+            if crate::ext2::mounted_source() == Some(source) {
+                MOUNT_TABLE[id].home_mounted = true;
+                HOME_MOUNT_REFS += 1;
+                return 0;
             }
+            return -16; // EBUSY: /home ja montado de outra origem
+        }
+        let r = match source {
+            "/dev/vda" => {
+                crate::block::select_virtio();
+                crate::ext2::mount()
+            }
+            "/dev/usbblk" => match crate::mbr::find_data_partition() {
+                Ok(lba) => {
+                    crate::block::select_usb(lba);
+                    crate::ext2::mount()
+                }
+                Err(e) => e,
+            },
+            _ => -19, // ENODEV: origem desconhecida
+        };
+        if r != 0 {
+            crate::block::select_virtio();
+            return r;
         }
         MOUNT_TABLE[id].home_mounted = true;
         HOME_MOUNT_REFS += 1;

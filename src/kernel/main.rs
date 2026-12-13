@@ -35,6 +35,8 @@ mod anon;
 mod block; // Fase 3 item 11: camada de bloco (/dev/vda)
 mod caps; // Fase 8 item 34: capabilities POSIX
 mod ext2; // Fase 3 item 12: ext2 gravavel (/home)
+mod font16; // Fase 11: fonte bitmap 16 px p/ a tela de panico
+mod mbr; // Fase 11: parser de MBR (particao de dados do pendrive)
 mod net; // Fase 4 item 15: pilha TCP/IP (virtio-net)
 mod drm; // Fase 7: DRM minimo (/dev/dri/card0, virgl)
 mod epoll;
@@ -461,6 +463,43 @@ fn panic(info: &PanicInfo) -> ! {
     }
     let _ = core::fmt::write(&mut W, format_args!("{}", info.message()));
     serial_write_str("\n");
+    // Tela de panico (Fase 11, riscos R3/R6): no PC real nao ha
+    // serial — a mensagem tem que aparecer na tela. Best-effort, sem
+    // alocacao: "arquivo:linha: mensagem", truncado em 256 bytes.
+    {
+        struct BufW<'a> {
+            buf: &'a mut [u8],
+            len: usize,
+        }
+        impl core::fmt::Write for BufW<'_> {
+            fn write_str(&mut self, s: &str) -> core::fmt::Result {
+                for &b in s.as_bytes() {
+                    if self.len < self.buf.len() {
+                        self.buf[self.len] = b;
+                        self.len += 1;
+                    }
+                }
+                Ok(())
+            }
+        }
+        let mut msgbuf = [0u8; 256];
+        let msglen = {
+            let mut w = BufW {
+                buf: &mut msgbuf,
+                len: 0,
+            };
+            if let Some(location) = info.location() {
+                let _ = core::fmt::write(
+                    &mut w,
+                    format_args!("{}:{}: ", location.file(), location.line()),
+                );
+            }
+            let _ = core::fmt::write(&mut w, format_args!("{}", info.message()));
+            w.len
+        };
+        let msg = core::str::from_utf8(&msgbuf[..msglen]).unwrap_or("panic");
+        crate::drivers::vesa::panic_screen(msg);
+    }
     // Diagnostico do que estava acontecendo (best-effort, sem lock que
     // bloqueie): ultimas trocas do scheduler, ultimos syscalls e o
     // estado do heap. Sem isso, um panico no meio do desktop nao diz

@@ -548,6 +548,49 @@ fn is_kernel_pd_index(idx: usize) -> bool {
     idx == 1 || (64..128).contains(&idx) || idx >= 508
 }
 
+/// Re-sincroniza as entradas MMIO (PD 508..512: xHCI 508/509,
+/// virtio-gpu 510/511) do PD do bootstrap em todos os espacos de
+/// endereco ja criados.
+///
+/// BUG REAL 2026-12-13 (Fase 11, persistencia no pendrive): o PID 1
+/// nasce em `spawn_elf` ANTES de `vesa::init`/`xhci::init` instalarem
+/// as janelas MMIO no PD do bootstrap (`map_mmio_window_slot`), e o
+/// `addrspace_new` COPIA o PD do bootstrap no instante da criacao.
+/// Resultado: o PD do PID 1 guardava as entradas 508/509 IDENTIDADE
+/// (RAM, 0x3F800000->0x3F800000) em vez do BAR do xHCI — todo acesso
+/// MMIO sob o CR3 dele lia lixo da RAM e o doorbell ia p/ a RAM:
+/// o HC nunca processava o CBW do BOT e o mount de /home no pendrive
+/// morria em `bulk timeout` (o `dump_state` provou: `v2p(mmio) =
+/// 0x3f9b0000`, identidade; `out_trb[3]` correto; event ring vazio).
+/// A enumeracao funcionava porque roda no kmain (CR3 do bootstrap,
+/// janela ja instalada) e o `usbtest` porque o execve cria espaco
+/// novo DEPOIS do init — so o PID 1 (que nunca faz execve de novo)
+/// ficava com o snapshot velho. O fix e propagar a instalacao da
+/// janela p/ os espacos existentes na hora em que ela acontece
+/// (`map_mmio_window_slot` chama aqui); espacos criados depois ja
+/// copiam o PD com a janela. Sem travas: o boot e single-thread
+/// aqui (escalonador parado ate `enter_userland`); o `physmap_ready`
+/// e necessario p/ alcancar os PDs dos processos.
+pub fn sync_mmio_windows() {
+    if !physmap_ready() {
+        return;
+    }
+    let boot_pd = crate::paging::pd_table_addr() as *const u64;
+    crate::process::for_each_addrspace(|space| {
+        let pd_pa = unsafe { (*space).pd_pa };
+        if pd_pa == 0 {
+            return;
+        }
+        let pd = phys_to_virt(pd_pa) as *mut u64;
+        for idx in 508..512usize {
+            let entry = unsafe { *boot_pd.add(idx) };
+            unsafe {
+                *pd.add(idx) = entry & !PTE_USER;
+            }
+        }
+    });
+}
+
 /// PTE (ou entrada 2 MB) -> (PA, flags). None se ausente.
 fn lookup_va(va: usize) -> Option<(usize, u64)> {
     if !physmap_ready() {

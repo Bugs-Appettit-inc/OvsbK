@@ -497,10 +497,132 @@ pub fn draw_test_pattern() {
     let _ = flush();
 }
 
+// --- Tela de panico (Fase 11, riscos R3/R6) ---
+//
+// No PC real nao ha serial: o log de boot e o panico se perderiam.
+// A tela de panico desenha a mensagem no fb (fundo vermelho escuro,
+// titulo + mensagem com a fonte 16 px do kernel) e da flush — e o
+// unico registro visivel de um panico sem serial. Best-effort, sem
+// alocacao e sem travas: se nao ha fb, nao faz nada; se a mensagem
+// tiver bytes fora do ASCII imprimivel, eles viram '?'.
+//
+// (Fase 11, performance maxima / Fase 12 Minecraft: isto NAO prende
+// o video ao VBE. O desenho usa so o FbInfo generico (addr/pitch/
+// width/height) — vale p/ qualquer fonte de fb que o vesa::init
+// selecionar (virtio-gpu, VBE, DISPI) e p/ um futuro driver DRM/i915
+// que publicar o scanout pelo mesmo FbInfo. O VBE e fallback de
+// boot, nao o caminho final: o 3D (DRM i915 + Mesa, HD 2500) e o que
+// vai destravar o Minecraft jogavel, e nada aqui impede essa troca.)
+
+/// Desenha um caractere da fonte 16 px em (x, y) com `color`.
+/// Devolve o avanco em pixels (0 se fora do fb / char invalido).
+fn draw_char(x: usize, y: usize, c: u8, color: u32) -> usize {
+    if !(0x20..=0x7E).contains(&c) {
+        return 0;
+    }
+    let (fb_w, fb_h, pitch, fb) = unsafe {
+        (
+            FB.width as usize,
+            FB.height as usize,
+            (FB.pitch as usize) / 4,
+            FB.addr as *mut u32,
+        )
+    };
+    if fb.is_null() || x >= fb_w || y >= fb_h {
+        return 0;
+    }
+    let idx = (c - 0x20) as usize;
+    let w = crate::font16::WIDTHS[idx] as usize;
+    for row in 0..16usize {
+        if y + row >= fb_h {
+            break;
+        }
+        let bits = crate::font16::BITS[idx][row];
+        for col in 0..16usize {
+            if col >= w {
+                break;
+            }
+            if bits & (0x8000u16 >> col) != 0 && x + col < fb_w {
+                unsafe {
+                    *fb.add((y + row) * pitch + x + col) = color;
+                }
+            }
+        }
+    }
+    w + 1
+}
+
+/// Desenha `text` com quebra de linha automatica na largura do fb,
+/// a partir de (x, y). Devolve o y da proxima linha livre.
+pub fn draw_text(x: usize, y: usize, text: &str, color: u32) -> usize {
+    if unsafe { !FB_READY || FB.addr == 0 } {
+        return y;
+    }
+    let fb_w = unsafe { FB.width as usize };
+    let mut cx = x;
+    let mut cy = y;
+    for &b in text.as_bytes() {
+        if b == b'\n' {
+            cx = x;
+            cy += 18;
+            continue;
+        }
+        let c = if (0x20..=0x7E).contains(&b) { b } else { b'?' };
+        // Quebra antes de desenhar se nao couber o glifo.
+        if cx + 16 > fb_w {
+            cx = x;
+            cy += 18;
+        }
+        cx += draw_char(cx, cy, c, color);
+    }
+    cy + 18
+}
+
+/// Tela de panico: pinta o fb de vermelho escuro, desenha o titulo
+/// e a mensagem, e da flush (no virtio-gpu, sem flush o host nao ve
+/// nada). Nao faz nada sem fb. Nunca aloca, nunca trava.
+pub fn panic_screen(msg: &str) {
+    unsafe {
+        if !FB_READY || FB.addr == 0 {
+            return;
+        }
+        let fb = FB.addr as *mut u32;
+        let w = FB.width as usize;
+        let h = FB.height as usize;
+        let pitch = (FB.pitch as usize) / 4;
+        for yy in 0..h {
+            for xx in 0..w {
+                *fb.add(yy * pitch + xx) = 0xFF60_0000;
+            }
+        }
+        // Borda branca (4 px).
+        for yy in 0..h {
+            for xx in 0..4 {
+                *fb.add(yy * pitch + xx) = 0xFFFF_FFFF;
+                *fb.add(yy * pitch + (w - 1 - xx)) = 0xFFFF_FFFF;
+            }
+        }
+        for xx in 0..w {
+            for yy in 0..4 {
+                *fb.add(yy * pitch + xx) = 0xFFFF_FFFF;
+                *fb.add((h - 1 - yy) * pitch + xx) = 0xFFFF_FFFF;
+            }
+        }
+    }
+    draw_text(24, 24, "KERNEL PANIC", 0xFFFF_FFFF);
+    draw_text(24, 48, msg, 0xFFFF_FFFF);
+    draw_text(
+        24,
+        72,
+        "Sem serial no PC real: esta tela e o registro do panico.",
+        0xFFFF_FFFF,
+    );
+    let _ = flush();
+}
+
 /// Escreve um pixel (usado pelo cursor do mouse em software, quando
 /// nao ha cursor de hardware). Sem clip fora do fb.
-pub fn put_pixel(x: i32, y: i32, color: u32) {
-    unsafe {
+pub fn put_pixel(x: i32, y: i32, color: u32) {    unsafe {
         if !FB_READY || FB.addr == 0 {
             return;
         }

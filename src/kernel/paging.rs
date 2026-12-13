@@ -223,6 +223,15 @@ fn map_mmio_window_slot(phys: u64, slot: usize) -> u64 {
         *pd.add(entry) = base | 0x83; // Present|RW|PS, kernel-only
         *pd.add(entry + 1) = (base + 0x20_0000) | 0x83;
     }
+    // Propaga p/ os espacos ja criados (o PID 1 nasce antes dos
+    // drivers — ver `addrspace::sync_mmio_windows`): sem isso o
+    // espaco velho guarda a entrada identidade (RAM) e o MMIO some.
+    crate::addrspace::sync_mmio_windows();
     invlpg((window_va + (phys - base)) as usize);
+    // Invalida tambem as 4 bases da janela no TLB do espaco atual
+    // (o sync pode ter remapado um espaco que esta rodando agora).
+    for va in [0x3F80_0000usize, 0x3FA0_0000, 0x3FC0_0000, 0x3FE0_0000] {
+        invlpg(va);
+    }
     window_va + (phys & 0x1F_FFFF)
 }
