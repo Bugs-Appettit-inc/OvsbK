@@ -4,11 +4,14 @@
 //   1. **virtio-gpu** (preferido, quando o dispositivo existe): o
 //      scanout e o buffer `SCANOUT_PIXELS` do driver (BSS,
 //      identity-mapped); o flush e TRANSFER_TO_HOST_2D + FLUSH.
-//   2. **VBE via Multiboot2** (fallback, QEMU com VGA padrao): o GRUB
-//      programa o modo 1280x800x32 e entrega a tag framebuffer (tipo 8)
-//      com o endereco fisico; o endereco e mapeado com
-//      `paging::map_2mb_range` (vive acima de 1 GB) e o flush e no-op
-//      (escrever na memoria do fb JA e o scanout).
+//   2. **VBE via Multiboot2** (fallback, QEMU com VGA padrao e PC
+//      real): o GRUB programa o modo 1024x768x32 e entrega a tag
+//      framebuffer (tipo 8) com o endereco fisico; o fb fisico e
+//      mapeado na janela fixa VA 0xC0000000
+//      (`paging::map_framebuffer`, PDP[3] compartilhado por todos
+//      os processos) e o flush e no-op (escrever na memoria do fb
+//      JA e o scanout). `FbInfo.addr` e essa VA, nao o endereco
+//      fisico — o offset dentro da pagina e o mesmo.
 //
 // O userland abre `/dev/fb0` (syscall open), faz `mmap` (o kernel
 // devolve o endereco do fb) e `ioctl(FB_FLUSH)` quando a tela muda.
@@ -235,13 +238,17 @@ fn multiboot_fb(mb_info: usize) -> Option<(u64, u32, u32, u32, u8)> {
             if ty == 0 || size < 8 {
                 break;
             }
-            if ty == 8 && size >= 24 {
+            if ty == 8 && size >= 32 {
                 let base = mb_info + off;
                 let addr = *(base as *const u64).add(1);
                 let pitch = *(base as *const u32).add(4);
                 let width = *(base as *const u32).add(5);
                 let height = *(base as *const u32).add(6);
                 let bpp = *((base + 28) as *const u8);
+                // framebuffer_type: 0=indexado, 1=RGB direto, 2=texto
+                // EGA (0xB8000 80x25 — GRUB sem modo grafico). So o
+                // RGB serve de fb; texto cai no DISPI/sem fb.
+                let fb_type = *((base + 29) as *const u8);
                 serial_write_str("[VESA] fb tag addr=0x");
                 log_hex(addr);
                 serial_write_str(" pitch=");
@@ -252,7 +259,12 @@ fn multiboot_fb(mb_info: usize) -> Option<(u64, u32, u32, u32, u8)> {
                 serial_write_num(height as usize);
                 serial_write_str(" bpp=");
                 serial_write_num(bpp as usize);
+                serial_write_str(" type=");
+                serial_write_num(fb_type as usize);
                 serial_write_str("\n");
+                if fb_type != 1 {
+                    return None;
+                }
                 return Some((addr, pitch, width, height, bpp));
             }
             off += (size + 7) & !7;
@@ -315,17 +327,16 @@ fn bochs_dispi(width: u32, height: u32) -> i32 {
     outw(DISPI_DATA, 0x41); // ENABLE | LFB
     let pitch = (width as usize) * 4;
     let size = pitch * (height as usize);
-    let pages = (size + 0x1F_FFFF) & !0x1F_FFFF;
-    let base = lfb & !0x1F_FFFF;
-    let mapped_len = (pages + (lfb - base) + 0x1F_FFFF) & !0x1F_FFFF;
-    if !paging::map_2mb_range(base, mapped_len) {
-        serial_write_str("[VESA] DISPI map falhou
-");
-        return -1;
-    }
+    let va = match paging::map_framebuffer(lfb as u64, size) {
+        Some(va) => va,
+        None => {
+            serial_write_str("[VESA] DISPI map falhou\n");
+            return -1;
+        }
+    };
     unsafe {
         FB = FbInfo {
-            addr: lfb as u64,
+            addr: va as u64,
             width,
             height,
             pitch: pitch as u32,
@@ -338,8 +349,10 @@ fn bochs_dispi(width: u32, height: u32) -> i32 {
     serial_write_num(width as usize);
     serial_write_str("x");
     serial_write_num(height as usize);
-    serial_write_str(" addr=0x");
+    serial_write_str(" phys=0x");
     log_hex(lfb as u64);
+    serial_write_str(" va=0x");
+    log_hex(va as u64);
     serial_write_str("\n");
     0
 }
@@ -374,19 +387,26 @@ pub fn init(mb_info: usize) -> i32 {
     }
     // 2. VBE via Multiboot2.
     match multiboot_fb(mb_info) {
-        Some((addr, pitch, width, height, bpp)) if addr != 0 && bpp == 32 && width > 0 && height > 0 => {
+        Some((addr, pitch, width, height, bpp))
+            if addr != 0
+                && bpp == 32
+                && width > 0
+                && height > 0
+                && width <= 4096
+                && height <= 4096
+                && pitch >= width * 4 =>
+        {
             let size = (pitch as usize) * (height as usize);
-            let pages = (size + 0x1F_FFFF) & !0x1F_FFFF;
-            let base = (addr as usize) & !0x1F_FFFF;
-            let mapped_len = pages + ((addr as usize) - base);
-            let mapped_len = (mapped_len + 0x1F_FFFF) & !0x1F_FFFF;
-            if !paging::map_2mb_range(base, mapped_len) {
-                serial_write_str("[VESA] map_2mb_range falhou\n");
-                return -1;
-            }
+            let va = match paging::map_framebuffer(addr, size) {
+                Some(va) => va,
+                None => {
+                    serial_write_str("[VESA] map_framebuffer falhou\n");
+                    return -1;
+                }
+            };
             unsafe {
                 FB = FbInfo {
-                    addr,
+                    addr: va as u64,
                     width,
                     height,
                     pitch,
@@ -401,8 +421,10 @@ pub fn init(mb_info: usize) -> i32 {
             serial_write_num(height as usize);
             serial_write_str(" pitch=");
             serial_write_num(pitch as usize);
-            serial_write_str(" addr=0x");
+            serial_write_str(" phys=0x");
             log_hex(addr);
+            serial_write_str(" va=0x");
+            log_hex(va as u64);
             serial_write_str("\n");
             0
         }

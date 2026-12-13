@@ -118,14 +118,24 @@ pub fn range_is_mapped(start: usize, end: usize) -> bool {
     start < end && is_page_aligned(start) && is_in_identity_map(end)
 }
 
-/// Tabela PD extra (4 KiB, alinhada) para mapear um segundo bloco de 1 GB
-/// alem do mapa identidade do bootstrap (ex.: framebuffer VBE em
-/// 0xE0000000, PDP indice 3). Uma unica tabela extra: so um bloco de
-/// 1 GB alem do primeiro e suportado por vez (suficiente para o fb).
+/// Tabela PD extra (4 KiB, alinhada) do bloco [3 GB, 4 GB) (PDP
+/// indice 3). E a janela fixa do framebuffer VBE/DISPI: o endereco
+/// FISICO do fb varia por hardware (QEMU std 0xFD000000, HD 2500
+/// depende da aperture/stolen memory), entao ele e mapeado sempre
+/// na VA `FB_WINDOW_VA`, com paginas de 2 MB USER — kernel e
+/// userspace (splash/X) enxergam o mesmo endereco em qualquer
+/// maquina, e todos os AddrSpaces compartilham esta PD via PDP[3]
+/// (ver `addrspace::sync_high_identity_windows`).
 #[repr(C, align(4096))]
 struct AlignedTable([u64; 512]);
 
 static mut PD_HIGH: AlignedTable = AlignedTable([0; 512]);
+
+/// VA fixa da janela do framebuffer VBE/DISPI (PDP indice 3).
+pub const FB_WINDOW_VA: usize = 0xC000_0000;
+/// Tamanho da janela do fb (32 MB: cobre 1920x1080x4 com folga de
+/// pitch; o teto do mmap de /dev/fb0 continua sendo o do virtio).
+pub const FB_WINDOW_SIZE: usize = 32 * 1024 * 1024;
 
 fn invlpg(va: usize) {
     unsafe {
@@ -142,10 +152,11 @@ fn reload_cr3() {
 }
 
 /// Mapeia `len` bytes a partir de `va_start` (identidade, VA==PA), em
-/// paginas de 2 MB com flags Present|RW|User|PS (0x87). Usado para o
-/// framebuffer VBE, que vive acima de 1 GB. Retorna false se o intervalo
-/// nao estiver alinhado a 2 MB ou precisar de um bloco de 1 GB sem PD
-/// (so o PDP indice 3 tem PD_HIGH; o indice 0 ja existe no bootstrap).
+/// paginas de 2 MB com flags Present|RW|User|PS (0x87). Retorna false
+/// se o intervalo nao estiver alinhado a 2 MB ou precisar de um bloco
+/// de 1 GB sem PD (so o PDP indice 3 tem PD_HIGH; o indice 0 ja existe
+/// no bootstrap). O framebuffer nao usa mais isto — ele vai p/ a
+/// janela fixa de `map_framebuffer` (o endereco fisico varia).
 pub fn map_2mb_range(va_start: usize, len: usize) -> bool {
     const PAGE_2MB: usize = 0x20_0000;
     if va_start & (PAGE_2MB - 1) != 0 || len == 0 || len & (PAGE_2MB - 1) != 0 {
@@ -182,6 +193,58 @@ pub fn map_2mb_range(va_start: usize, len: usize) -> bool {
     }
     reload_cr3();
     true
+}
+
+/// Mapeia o framebuffer fisico (`phys`, `len` bytes) na janela fixa
+/// `FB_WINDOW_VA` e devolve a VA do primeiro byte do fb (com o
+/// offset dentro da pagina de 2 MB preservado), ou None se nao
+/// couber na janela. Paginas de 2 MB Present|RW|User|PS: o fb e a
+/// excecao explicita de memoria compartilhada com o userspace.
+///
+/// BUG REAL 2026-12-13 (PC real + QEMU `-vga std`): o fb era mapeado
+/// identidade no endereco fisico (0xFD000000 no QEMU) so no PD do
+/// bootstrap, e o `addrspace_new` copiava o ponteiro da PD_HIGH p/
+/// `pml4[3]` em vez de `pdp[3]` — nenhum processo enxergava o fb:
+/// splash e Xfbdev morriam com SIGSEGV escrevendo em 0xFD000000 e a
+/// tela ficava no padrao de teste/cursor. Com a janela fixa +
+/// PDP[3] compartilhado (sync abaixo), o fb aparece em todos os
+/// espacos, inclusive nos criados antes do `vesa::init` (PID 1).
+pub fn map_framebuffer(phys: u64, len: usize) -> Option<usize> {
+    const PAGE_2MB: u64 = 0x20_0000;
+    if phys == 0 || len == 0 {
+        return None;
+    }
+    let base = phys & !(PAGE_2MB - 1);
+    let offset = (phys - base) as usize;
+    let mapped_len = (offset + len + (PAGE_2MB as usize) - 1) & !((PAGE_2MB as usize) - 1);
+    if mapped_len > FB_WINDOW_SIZE {
+        return None;
+    }
+    let pdp = pdp_table_addr() as *mut u64;
+    let pd_high = core::ptr::addr_of!(PD_HIGH) as usize;
+    unsafe {
+        let cur = *pdp.add(3);
+        if cur == 0 {
+            *pdp.add(3) = (pd_high as u64) | 0x07;
+        } else if (cur & !0xFFF) as usize != pd_high {
+            return None; // PDP[3] ja e de outra tabela: nao sobrescrever
+        }
+        let mut i = 0usize;
+        while i * (PAGE_2MB as usize) < mapped_len {
+            PD_HIGH.0[i] = (base + (i as u64) * PAGE_2MB)
+                | PTE_PRESENT
+                | PTE_RW
+                | PTE_USER
+                | PTE_PS;
+            invlpg(FB_WINDOW_VA + i * (PAGE_2MB as usize));
+            i += 1;
+        }
+    }
+    reload_cr3();
+    // Propaga o PDP[3] p/ os espacos ja criados (PID 1 nasce antes
+    // dos drivers — mesmo padrao do sync_mmio_windows).
+    crate::addrspace::sync_high_identity_windows();
+    Some(FB_WINDOW_VA + offset)
 }
 
 /// Numero maximo de janelas MMIO de 4 MB (slots 0..7): entradas da PD
