@@ -184,6 +184,14 @@ pub fn map_2mb_range(va_start: usize, len: usize) -> bool {
     true
 }
 
+/// Numero maximo de janelas MMIO de 4 MB (slots 0..7): entradas da PD
+/// 496..511, VA 0x3E000000..0x40000000. Cada janela sacrifica 4 MB do
+/// topo do mapa identidade de 1 GB; os frames continuam acessiveis
+/// via physmap (ver `addrspace::sync_mmio_windows`).
+pub const MMIO_WINDOW_SLOTS: usize = 8;
+/// Primeira entrada da PD usada por janelas MMIO (slot 7).
+pub const MMIO_WINDOW_PD_FIRST: usize = 496;
+
 /// Janela MMIO do Redondo (virtio_gpu.c `map_mmio`): mapeia 4 MB de MMIO
 /// fisico (ex.: BAR do virtio-gpu, acima de 1 GB) nas entradas 510/511 da
 /// PD do primeiro GB, VA 0x3FC00000. Retorna a VA correspondente a `phys`,
@@ -203,14 +211,24 @@ pub fn map_mmio_window2(phys: u64) -> u64 {
     map_mmio_window_slot(phys, 1)
 }
 
+/// Janela MMIO generica (Fase 12, driver i915): mapeia 4 MB de MMIO
+/// fisico no slot `slot` (0..MMIO_WINDOW_SLOTS) e devolve a VA
+/// correspondente a `phys` (ou `phys` direto se < 1 GB). Slots 0 e 1
+/// sao os de cima (virtio-gpu, xHCI); o i915 usa 2 = BAR 0 (MMIO),
+/// 3 = tabela GTT e 4 = fatia da aperture (BAR 2). Retorna 0 se o
+/// slot nao existe ou `phys` == 0.
+pub fn map_mmio_window_n(phys: u64, slot: usize) -> u64 {
+    map_mmio_window_slot(phys, slot)
+}
+
 fn map_mmio_window_slot(phys: u64, slot: usize) -> u64 {
-    // slot 0: entradas 510/511, VA 0x3FC00000 (virtio-gpu).
-    // slot 1: entradas 508/509, VA 0x3F800000 (xHCI).
-    let (window_va, entry) = if slot == 0 {
-        (0x3FC0_0000u64, 510usize)
-    } else {
-        (0x3F80_0000u64, 508usize)
-    };
+    if slot >= MMIO_WINDOW_SLOTS {
+        return 0;
+    }
+    // slot N: entradas (510 - 2N)/(511 - 2N), VA 0x3FC00000 - N*4 MB.
+    // (slot 0 -> 510/511, 0x3FC00000; slot 1 -> 508/509, 0x3F800000.)
+    let entry = 510usize - 2 * slot;
+    let window_va = 0x3FC0_0000u64 - (slot as u64) * 0x40_0000;
     if phys == 0 {
         return 0;
     }
@@ -228,10 +246,9 @@ fn map_mmio_window_slot(phys: u64, slot: usize) -> u64 {
     // espaco velho guarda a entrada identidade (RAM) e o MMIO some.
     crate::addrspace::sync_mmio_windows();
     invlpg((window_va + (phys - base)) as usize);
-    // Invalida tambem as 4 bases da janela no TLB do espaco atual
+    // Invalida as duas bases da janela no TLB do espaco atual
     // (o sync pode ter remapado um espaco que esta rodando agora).
-    for va in [0x3F80_0000usize, 0x3FA0_0000, 0x3FC0_0000, 0x3FE0_0000] {
-        invlpg(va);
-    }
+    invlpg(window_va as usize);
+    invlpg((window_va + 0x20_0000) as usize);
     window_va + (phys & 0x1F_FFFF)
 }

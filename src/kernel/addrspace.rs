@@ -582,10 +582,20 @@ pub fn sync_mmio_windows() {
             return;
         }
         let pd = phys_to_virt(pd_pa) as *mut u64;
-        for idx in 508..512usize {
+        // Copia SO as entradas que sao janelas MMIO (nao-identidade):
+        // as entradas de RAM do topo do primeiro GB continuam com o
+        // bit USER do espaco do processo — copiar uma entrada
+        // identidade com `& !PTE_USER` tiraria o acesso do userspace
+        // a essa RAM. Uma entrada identidade e `idx*2 MB | 0x87`
+        // (mascarando Accessed/Dirty, que a CPU seta sozinha); uma
+        // janela e `base >= 1 GB | 0x83`, nunca igual a identidade.
+        for idx in crate::paging::MMIO_WINDOW_PD_FIRST..512usize {
             let entry = unsafe { *boot_pd.add(idx) };
-            unsafe {
-                *pd.add(idx) = entry & !PTE_USER;
+            let identity = (idx as u64) * 0x20_0000 | 0x87;
+            if entry & !0x60 != identity {
+                unsafe {
+                    *pd.add(idx) = entry & !PTE_USER;
+                }
             }
         }
     });
