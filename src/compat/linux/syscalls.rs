@@ -5685,14 +5685,14 @@ fn do_recvmsg(fd: usize, msg: usize) -> u64 {
     // o flag e alguem ja enviou, anexa o cmsg (SOL_SOCKET /
     // SCM_CREDENTIALS + struct ucred pid/uid/gid, 12 bytes) DEPOIS de
     // um eventual SCM_RIGHTS — ou no inicio do buffer se nao houve
-    // fds. cmsg_len = CMSG_LEN(12) = 32 (cabecalho de 16 + 12 de dado
-    // alinhado p/ 16). Sem espaco no buffer de controle: MSG_CTRUNC.
+    // fds. cmsg_len = CMSG_LEN(12) = 28 (cabecalho de 16 + 12 de dado
+    // espaco total 32. Sem espaco no buffer de controle: MSG_CTRUNC.
     if is_sock && crate::socket::passcred(sock) {
         if let Some((pid, uid, gid)) = crate::socket::sender_cred(sock) {
             let used = r64(msg, 40) as usize; // ja escrito pelo SCM_RIGHTS (0 se nada)
             let off = (used + 7) & !7;
             if control != 0 && off + 32 <= controllen {
-                w64(control + off, 0, 32); // cmsg_len
+                w64(control + off, 0, 28); // cmsg_len
                 w32(control + off, 8, 1); // cmsg_level = SOL_SOCKET
                 w32(control + off, 12, 2); // cmsg_type = SCM_CREDENTIALS
                 w32(control + off, 16, pid);
