@@ -13,6 +13,25 @@
 // **E dependencia de:** [../compat/linux/elf.rs](../compat/linux/elf.rs.md),
 //   [../compat/linux/syscalls.rs](../compat/linux/syscalls.rs.md) (VFS),
 //   [syscall.rs](syscall.rs.md) (open de arquivos)
+//
+// **ISO limpa (Fase 9 item 36):** as entradas marcadas com
+// `#[cfg(feature = "dev-tests")]` sao programas de teste e diagnostico
+// (addrtest, toolstest, egl-test, logintest, ...) e SO entram no
+// initramfs no build de dev (`make dev`, feature `dev-tests` — ver
+// Cargo.toml). A ISO final (`make`, CI "Build ISO") nao os embute:
+// o /bin dela so tem os programas do sistema. Ficam DE FORA da
+// divisao (isto e, na ISO final) por decisao documentada:
+//   - `/bin/xfocus`: o xsession o lanca e espera por ele (foco
+//     inicial do desktop) — componente da sessao, nao teste.
+//   - `/bin/mkfs.ext2`: utilitario de sistema (formata discos),
+//     nao programa de teste.
+//   - `/bin/wm`, `/bin/term`: apps legados da Fase 6 (nao testes).
+//   - `/music/test.wav`, `/video/test.ovv`, `/video/test.wav`,
+//     `/roms/dmg-acid2.gb`: midia/ROM padrao do wavplay, vidplay e
+//     do menu "Game Boy" do fvwm (que os lanca sem argumento).
+//   - `/hello.txt`: arquivo de demonstracao (nao e programa).
+// A lista exata de testes vive em `userland/cleanisotest.c`
+// (DEV_ONLY) e e verificada pelo harness `tests/dbg-cleaniso.py`.
 
 /// Um arquivo do initramfs: caminho + conteudo.
 pub struct InitFile {
@@ -25,49 +44,265 @@ pub static FILES: &[InitFile] = &[
         path: "/bin/shell",
         data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/shell.elf")),
     },
+    #[cfg(feature = "dev-tests")]
     InitFile {
         path: "/bin/hello",
         data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/hello.elf")),
     },
+    #[cfg(feature = "dev-tests")]
     InitFile {
         path: "/bin/linux-hello",
         data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/linux-hello.elf")),
     },
+    #[cfg(feature = "dev-tests")]
     InitFile {
         path: "/bin/linux-tls-test",
         data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/linux-tls-test.elf")),
     },
+    #[cfg(feature = "dev-tests")]
     InitFile {
         path: "/bin/epoll-test",
         data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/epoll-test.elf")),
     },
+    #[cfg(feature = "dev-tests")]
     InitFile {
         path: "/bin/drm-test",
         // Fase 7: teste do DRM minimo (/dev/dri/card0, virgl).
         data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/drm-test.elf")),
     },
+    #[cfg(feature = "dev-tests")]
+    InitFile {
+        path: "/bin/addrtest",
+        // Fase 1 do roadmap: isolamento de espacos de endereco (fork
+        // com escrita no mesmo VA + NULL-deref do filho).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/addrtest.elf")),
+    },
+    #[cfg(feature = "dev-tests")]
+    InitFile {
+        path: "/bin/printargv",
+        // Fase 1 do roadmap: diagnostico do argv do execve.
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/printargv.elf")),
+    },
+    #[cfg(feature = "dev-tests")]
+    InitFile {
+        path: "/bin/forktest",
+        // Fase 1 do roadmap: diagnostico do fork+execve (popen do X).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/forktest.elf")),
+    },
+    #[cfg(feature = "dev-tests")]
+    InitFile {
+        path: "/bin/exectest",
+        // Fase 1 do roadmap: diagnostico do execve do egl-test.
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/exectest.elf")),
+    },
+    #[cfg(feature = "dev-tests")]
+    InitFile {
+        path: "/bin/stattest",
+        // Fase 1 do roadmap: diagnostico do "not found" do ash
+        // (stat/access/openat/getdents64 em /bin/egl-test).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/stattest.elf")),
+    },
+    #[cfg(feature = "dev-tests")]
+    InitFile {
+        path: "/bin/segvtest",
+        // Fase 1 do roadmap, item 2: entrega de SIGSEGV (handler
+        // que imprime e sai com 42, depois NULL-deref).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/segvtest.elf")),
+    },
+    #[cfg(feature = "dev-tests")]
+    InitFile {
+        path: "/bin/hog",
+        // Fase 1 do roadmap, item 3: CPU hog p/ validar o
+        // escalonador preemptivo (loop puro em Ring 3, ou loop de
+        // getpid() com o arg "sys").
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/hog.elf")),
+    },
+    #[cfg(feature = "dev-tests")]
+    InitFile {
+        path: "/bin/memstress",
+        // Fase 1 do roadmap, item 4: estresse de memoria — N filhos
+        // que crescem o brk, fazem mmap, desfazem e saem; valida o
+        // reaper do espaco de endereco (frames voltam a linha de
+        // base) e o fix do do_brk (sem vazamento por crescimento).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/memstress.elf")),
+    },
+    #[cfg(feature = "dev-tests")]
+    InitFile {
+        path: "/bin/javatest",
+        // Fase 12 (Minecraft 1.7.10): teste dos bloqueadores 4 e 5 do
+        // HotSpot — FPU/SSE por processo e munmap parcial (+ sonda da
+        // arena de 48 MB). Roda como PID 1 no teste (substituindo o
+        // init.elf) e imprime no serial; ver
+        // docs/minecraft-1.7.10-investigacao.md, secao 10.
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/javatest.elf")),
+    },
+    #[cfg(feature = "dev-tests")]
+    InitFile {
+        path: "/bin/dup2test",
+        // Fase 1 do roadmap, item 6: valida o dup2 (fd alto e alvos
+        // 0/1/2) e o EBADF p/ fd invalido.
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/dup2test.elf")),
+    },
+    #[cfg(feature = "dev-tests")]
+    InitFile {
+        path: "/bin/jobctl",
+        // Fase 2 do roadmap, item 10: diagnostico do controle de
+        // job do terminal (a sequencia do ash: tcgetpgrp/tcsetpgrp).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/jobctl.elf")),
+    },
+    #[cfg(feature = "dev-tests")]
+    InitFile {
+        path: "/bin/musljob",
+        // Fase 2 do roadmap, item 10: mesmo diagnostico do jobctl,
+        // mas com a libc musl (getpgrp/tcgetpgrp/tcsetpgrp da libc).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/musljob")),
+    },
+    #[cfg(feature = "dev-tests")]
+    InitFile {
+        path: "/bin/blktest",
+        // Fase 3 do roadmap, item 11: teste do disco virtio-blk
+        // (/dev/vda) — padrao por setor, pread/pwrite, casos de erro.
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/blktest.elf")),
+    },
+    #[cfg(feature = "dev-tests")]
+    InitFile {
+        path: "/bin/ext2test",
+        // Fase 3 do roadmap, item 12: teste do ext2 gravavel + mount
+        // em /home — mkdir/rename/link/truncate/getdents, chdir e
+        // dirfd relativo, fsync/sync, umount/remount e persistencia
+        // entre reboots (modo "verify").
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/ext2test.elf")),
+    },
+    InitFile {
+        path: "/bin/mkfs.ext2",
+        // Fase 3 do roadmap, item 12: formata /dev/vda como ext2 rev 0
+        // (blocos de 4 KiB, 1 grupo, ate 128 MiB).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/mkfs.ext2.elf")),
+    },
+    #[cfg(feature = "dev-tests")]
+    InitFile {
+        path: "/bin/tmpfstest",
+        // Fase 3 do roadmap, item 13: teste do tmpfs completo —
+        // mkdir aninhado, arquivos (incl. 200 KiB), truncate/seek,
+        // getdents, rename/link/unlink/rmdir, stat/access/chdir,
+        // dirfd relativo e /tmp/.fvwm/ com escrita.
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/tmpfstest.elf")),
+    },
+    #[cfg(feature = "dev-tests")]
+    InitFile {
+        path: "/bin/nettest",
+        // Fase 4 do roadmap, item 15: teste da rede virtio-net +
+        // pilha TCP/IP — DHCP (IP via getsockname), ping no gateway
+        // (ICMP raw), DNS (UDP p/ 10.0.2.3), UDP echo p/ o host,
+        // HTTP GET via TCP p/ o host e listen/accept (o host conecta
+        // de volta pelo hostfwd).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/nettest.elf")),
+    },
+    #[cfg(feature = "dev-tests")]
+    InitFile {
+        path: "/bin/dnstest",
+        // Correcao do teste manual, pre-requisito do item 22: sonda
+        // dos caminhos de DNS real — UDP/TCP p/ o DNS do DHCP
+        // (opcao 6, via getsockopt SO_ORRA_DNS) e p/ 8.8.8.8, +
+        // HTTP GET real. Imprime "DNSTEST <passo> OK/FAIL".
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/dnstest.elf")),
+    },
+    #[cfg(feature = "dev-tests")]
+    InitFile {
+        path: "/bin/sndtest",
+        // Fase 4 do roadmap, item 16: teste do som AC97 — tom de
+        // 440 Hz (2 s) + 880 Hz (1 s), 48 kHz S16 stereo, via
+        // /dev/dsp, com SYNC entre os tons.
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/sndtest.elf")),
+    },
+    #[cfg(feature = "dev-tests")]
+    InitFile {
+        path: "/bin/usbtest",
+        // Fase 5 do roadmap, item 17: teste do USB xHCI — lista
+        // os dispositivos por ioctl e espera uma tecla no teclado
+        // HID (interrupt IN via /dev/usbhid).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/usbtest.elf")),
+    },
+    #[cfg(feature = "dev-tests")]
+    InitFile {
+        path: "/bin/proctest",
+        // Fase 6 do roadmap, item 29: teste do /proc, /sys e
+        // /dev dinamico — roda todas as checagens e imprime
+        // "PROCTEST PASS n/n" (ou FAIL com o passo).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/proctest.elf")),
+    },
+    InitFile {
+        path: "/bin/init",
+        // Fase 6 do roadmap, item 28: PID 1 em userspace — sobe os
+        // servicos (shell + xstart), reinicia o que morre, reapa os
+        // orfaos (subreaper) e desliga/reinicia limpo. O kmain o
+        // lanca como primeiro processo (pid 1).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/init.elf")),
+    },
+    InitFile {
+        path: "/bin/xstart",
+        // Fase 6 do roadmap, item 28: supervisor do desktop — sobe
+        // X + fvwm + st e fica vivo enquanto o X viver; quando o X
+        // morre, sai e o init reinicia o servico.
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/xstart.elf")),
+    },
+    #[cfg(feature = "dev-tests")]
+    InitFile {
+        path: "/bin/inittest",
+        // Fase 6 do roadmap, item 28: teste do init — PID 1 existe
+        // + danca do orfao (re-parent p/ o init).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/inittest.elf")),
+    },
+    #[cfg(feature = "dev-tests")]
+    InitFile {
+        path: "/bin/splash",
+        // Fase 9 do roadmap, item 37: tela de boot — logo OvsbOS,
+        // modulos carregando, barra de progresso; sai sozinho quando
+        // o desktop sobe. Subido pelo /bin/init (one-shot).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/splash.elf")),
+    },
+    #[cfg(feature = "dev-tests")]
+    InitFile {
+        path: "/bin/splashtest",
+        // Fase 9 do roadmap, item 37: teste da tela de boot —
+        // confere o progresso final, o splash.done e o handoff p/
+        // o desktop; resultado em /home/splashtest-result.txt.
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/splashtest.elf")),
+    },
+    #[cfg(feature = "dev-tests")]
+    InitFile {
+        path: "/bin/killtest",
+        // Fase 6 do roadmap, item 28: diagnostico da entrega de
+        // sinal ao PID 1 — kill(1, 15) direto, imprime o retorno.
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/killtest.elf")),
+    },
+    #[cfg(feature = "dev-tests")]
     InitFile {
         path: "/bin/egl-test",
         // Fase 7: cliente EGL/GLES2 minimo (Mesa virgl estatico, 20 MB).
         data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/egl-test")),
     },
+    #[cfg(feature = "dev-tests")]
     InitFile {
         path: "/bin/phdr-test",
         // Fase 7: diagnostico do dladdr/dl_iterate_phdr (o Mesa usa
         // build_id_find_nhdr_for_addr no virgl_disk_cache_create).
         data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/phdr-test")),
     },
+    #[cfg(feature = "dev-tests")]
     InitFile {
         path: "/bin/xinfo",
         // Diagnostico X11: lista a arvore de janelas e verifica o WM
         // (openbox) — p/ investigar a falta de janela decorada.
         data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/xinfo")),
     },
+    #[cfg(feature = "dev-tests")]
     InitFile {
         path: "/bin/socktest",
         // Sonda crua do socket do X (sem libX11).
         data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/socktest")),
     },
+    #[cfg(feature = "dev-tests")]
     InitFile {
         path: "/bin/ptytest",
         // Diagnostico do openpty() do st (o st morre com ENOTTY).
@@ -79,6 +314,289 @@ pub static FILES: &[InitFile] = &[
         // getpwuid(getuid()) e morrem sem ele ("getpwuid: No such
         // file or directory"). Fonte: userland/passwd.txt.
         data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/passwd.txt")),
+    },
+    InitFile {
+        path: "/etc/shadow",
+        // Senhas (hash SHA-512) — Fase 8 item 30. O login, o su, o
+        // sudo e o passwd leem daqui (ou do overlay gravavel, ver
+        // logincommon.h). Senhas padrao em userland/shadow.txt.
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/shadow.txt")),
+    },
+    InitFile {
+        path: "/etc/group",
+        // Grupos (wheel p/ o sudo) — Fase 8 item 30.
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/group.txt")),
+    },
+    InitFile {
+        path: "/etc/sudoers",
+        // Regras do sudo — Fase 8 item 30.
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/sudoers.txt")),
+    },
+    InitFile {
+        path: "/etc/issue",
+        // Banner do getty no console — Fase 8 item 30.
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/issue.txt")),
+    },
+    InitFile {
+        path: "/bin/login",
+        // Login de verdade (Fase 8 item 30): prompt, senha com
+        // crypt(), sessao (setsid + setuid/setgid + shell). Substitui
+        // o applet do BusyBox (que lia so o /etc/shadow de build e
+        // nao conhecia o overlay gravavel do passwd).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/login")),
+    },
+    InitFile {
+        path: "/bin/getty",
+        // Getty do console (Fase 8 item 30): imprime o /etc/issue,
+        // le o usuario e executa o login. Servico do init.
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/getty")),
+    },
+    InitFile {
+        path: "/bin/su",
+        // Troca de usuario (Fase 8 item 30): o applet `su` NAO esta
+        // compilado no BusyBox (o symlink antigo era morto) — este e
+        // o su de verdade, com senha do usuario-alvo p/ nao-root.
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/su")),
+    },
+    InitFile {
+        path: "/bin/sudo",
+        // Sudo (Fase 8 item 30): setuid root (04755, ver
+        // initramfs_file_mode), senha do chamador, auditoria no
+        // syslog. Sem ele o sudo nao sai do uid do chamador.
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/sudo")),
+    },
+    InitFile {
+        path: "/bin/passwd",
+        // Troca de senha (Fase 8 item 30): escreve no overlay
+        // gravavel (/home/etc/shadow ou /tmp/shadow).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/passwd")),
+    },
+    #[cfg(feature = "dev-tests")]
+    InitFile {
+        path: "/bin/logintest",
+        // Teste headless do item 30 (syslog, uid/setuid, crypt,
+        // sudoers, /dev/log) — escreve /home/logintest-result.txt.
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/logintest")),
+    },
+    #[cfg(feature = "dev-tests")]
+    InitFile {
+        path: "/bin/sectest",
+        // Teste headless do item 34 (capabilities, namespaces
+        // UTS/mount, seccomp) — escreve /home/sectest-result.txt.
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/sectest")),
+    },
+    #[cfg(feature = "dev-tests")]
+    InitFile {
+        path: "/bin/sectest-suid",
+        // Mesmo binario do sectest, com modo 04755 (ver
+        // initramfs_file_mode em syscalls.rs) — p/ o teste
+        // no_new_privs x setuid (o exec tem que subir o euid p/ 0
+        // sem NNP e ficar em 1000 com NNP).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/sectest")),
+    },
+    InitFile {
+        path: "/bin/xdm",
+        // Display manager do Xorg 1.1.15 (Fase 8 item 23, porte do
+        // XDM — substitui o greeter /bin/xlogin): gerencia o X, o
+        // greeter (widget Login, tematizado via Xresources) e a
+        // sessao; autentica pelo shadow overlay (patch ORRA) e
+        // escreve o utmp/wtmp. Estatico, vendored em build/.
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/xdm")),
+    },
+    InitFile {
+        path: "/bin/xrdb",
+        // Carrega o Xresources do greeter (Fase 8 item 23, porte do
+        // XDM) — o xdm o executa como `/bin/xrdb -nocpp` (sem cpp
+        // no ORRA). Estatico, vendored em build/.
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/xrdb")),
+    },
+    InitFile {
+        path: "/bin/xdm-server",
+        // Wrapper do servidor X (Fase 8 item 23, porte do XDM):
+        // forka o Xfbdev com os args do Xservers + -auth do xdm,
+        // escreve /tmp/xserver.pid e reivindica o display.
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/xdm-server.elf")),
+    },
+    #[cfg(feature = "dev-tests")]
+    InitFile {
+        path: "/bin/fonttest",
+        // Diagnostico das fontes core do X (Fase 8 item 23, porte
+        // do XDM): imprime o font path, lista as fontes e testa
+        // XLoadQueryFont p/ fixed/aliases/XLFDs. O greeter nao
+        // carregava nenhuma fonte core e a caixa ficava invisivel.
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/fonttest")),
+    },
+    InitFile {
+        path: "/etc/X11/xdm/xdm-config",
+        // Config do XDM (Fase 8 item 23): errorLogFile vazio (o
+        // stderr fica no serial, p/ o harness ler os marcadores),
+        // xrdb -nocpp, session/startup/reset/setup, sem XDMCP.
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/xdm-config/xdm-config")),
+    },
+    InitFile {
+        path: "/etc/X11/xdm/Xservers",
+        // Display local :0 — /bin/xdm-server + args do Xfbdev.
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/xdm-config/Xservers")),
+    },
+    InitFile {
+        path: "/etc/X11/xdm/Xsession",
+        // Sessao do usuario (roda como o usuario): escreve
+        // /tmp/.xlogin e executa /bin/xsession.
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/xdm-config/Xsession")),
+    },
+    InitFile {
+        path: "/etc/X11/xdm/Xsetup_0",
+        // Roda como root depois que o X sobe (antes do greeter):
+        // cria /tmp/.desktop-up e pinta o fundo da raiz.
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/xdm-config/Xsetup_0")),
+    },
+    InitFile {
+        path: "/etc/X11/xdm/Xstartup",
+        // Roda como root depois do login OK: sobe o lockd e
+        // registra o pid p/ o Xreset.
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/xdm-config/Xstartup")),
+    },
+    InitFile {
+        path: "/etc/X11/xdm/Xreset",
+        // Roda como root depois que a sessao termina: mata os apps
+        // da sessao e o lockd e limpa as flags da sessao.
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/xdm-config/Xreset")),
+    },
+    InitFile {
+        path: "/etc/X11/xdm/Xresources",
+        // Tema do greeter XDM (Fase 8 item 23): paleta escura +
+        // acento azul, fontes core XLFD do misc PCF, logo ORRA.
+        // Sem diretivas cpp (o xrdb roda com -nocpp).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/xdm-config/Xresources")),
+    },
+    InitFile {
+        path: "/etc/X11/xdm/orra.xpm",
+        // Logo do greeter XDM (XPM 280x100, fundo transparente).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/xdm-config/orra.xpm")),
+    },
+    InitFile {
+        path: "/bin/xsession",
+        // Sessao grafica do usuario (Fase 8 item 23): le
+        // /tmp/.xlogin, monta o env e forka os apps do desktop
+        // (dbus-daemon, audiod, fvwm, xwallpaper, settingsd,
+        // notifyd, st, xfocus) como o usuario logado.
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/xsession")),
+    },
+    #[cfg(feature = "dev-tests")]
+    InitFile {
+        path: "/bin/multitest",
+        // Teste do item 23 (kill EPERM, perms da VFS, O_APPEND,
+        // exec, utmp/wtmp, /var/log/messages) — escreve
+        // /home/multitest-result.txt.
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/multitest")),
+    },
+    InitFile {
+        path: "/bin/who",
+        // Quem esta logado (Fase 8 item 23): le /var/run/utmp.
+        // Substitui o link do coreutils (removido de LINKS — o who
+        // do coreutils lia o utmp do Linux e nao via ninguem).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/who")),
+    },
+    InitFile {
+        path: "/bin/dbus-daemon",
+        // Daemon do barramento de sessao D-Bus (Fase 8 item 31):
+        // AUTH EXTERNAL + HELLO + roteamento + org.freedesktop.DBus.
+        // Sobe pelo xstart (desktop); o endereco e
+        // unix:path=/tmp/dbus-session.
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/dbus-daemon")),
+    },
+    #[cfg(feature = "dev-tests")]
+    InitFile {
+        path: "/bin/dbustest",
+        // Teste headless do item 31 (barramento + servicos) —
+        // escreve /home/dbustest-result.txt.
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/dbustest")),
+    },
+    InitFile {
+        path: "/bin/dbus-send",
+        // Cliente D-Bus de linha de comando (Fase 8 item 31):
+        // dbus-send DEST CAMINHO IFACE.METODO [ARGS...].
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/dbus-send")),
+    },
+    InitFile {
+        path: "/bin/settingsd",
+        // Servico de configuracoes (Fase 8 item 31): org.orra.Settings
+        // (Properties Get/Set/GetAll, persistido em /home/etc).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/settingsd")),
+    },
+    InitFile {
+        path: "/bin/display-set",
+        // CLI do seletor de resolucao (Fase 9 item 39): grava
+        // display.resolution (D-Bus + copia de sistema) e reinicia
+        // o desktop no novo modo.
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/display-set")),
+    },
+    #[cfg(feature = "dev-tests")]
+    InitFile {
+        path: "/bin/displaytest",
+        // Teste headless do item 39 (modeset + clamp + EBUSY +
+        // D-Bus) — imprime "DISPLAYTEST PASS n/n".
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/displaytest")),
+    },
+    InitFile {
+        path: "/bin/display-settings",
+        // Janela de configuracoes do display (Fase 9 item 39):
+        // lista os modos, delega a aplicacao ao display-set.
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/display-settings")),
+    },
+    InitFile {
+        path: "/bin/notifyd",
+        // Servico de notificacoes (Fase 8 item 31):
+        // org.freedesktop.Notifications (popup no desktop + syslog).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/notifyd")),
+    },
+    InitFile {
+        path: "/bin/lockd",
+        // Bloqueador de tela (Fase 8 item 31):
+        // org.freedesktop.ScreenSaver (Lock/GetActive, senha do root).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/lockd")),
+    },
+    InitFile {
+        path: "/bin/audiod",
+        // Daemon de audio em userspace (Fase 8 item 33): mixer de
+        // varios clientes em /tmp/orra-audio, volume por cliente +
+        // master, toca o mix no /dev/dsp. Sobe pelo xstart.
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/audiod")),
+    },
+    InitFile {
+        path: "/bin/curl",
+        // Ferramenta de download estilo curl (Fase 8 item 22):
+        // GET HTTP/1.0 em streaming p/ stdout ou arquivo (-o).
+        // Sem HTTPS (sem TLS no ORRA ainda).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/curl")),
+    },
+    InitFile {
+        path: "/bin/pkg",
+        // Gerenciador de pacotes (Fase 8 item 22): install (do
+        // repositorio HTTP, de URL ou de arquivo .orra), remove,
+        // list, search, files, repo. Instala em /home (ext2).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/pkg")),
+    },
+    #[cfg(feature = "dev-tests")]
+    InitFile {
+        path: "/bin/pkgtest",
+        // Teste de ponta a ponta do item 22 (curl + install +
+        // hello + list + remove + reinstall) — imprime
+        // "PKGTEST PASS 8/8".
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/pkgtest")),
+    },
+    InitFile {
+        path: "/bin/mixer",
+        // Mixer de linha de comando (Fase 8 item 33): volume
+        // master, mute, lista de clientes, volume por cliente.
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/mixer")),
+    },
+    #[cfg(feature = "dev-tests")]
+    InitFile {
+        path: "/bin/audiotest",
+        // Teste headless do item 33 (mixagem, volume, mute) —
+        // escreve /home/audiotest-<modo>.txt.
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/audiotest")),
     },
     InitFile {
         path: "/bin/x11",
@@ -190,17 +708,6 @@ pub static FILES: &[InitFile] = &[
         data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/fonts/truetype/DejaVuSans-Bold.ttf")),
     },
     InitFile {
-        path: "/bin/openbox",
-        // Openbox REAL 3.6.1 (musl estatico, ET_EXEC, -no-pie, stripped,
-        // 7,6 MB), compilado fora em 2026-12-04 com a pilha do sysroot
-        // (libX11/libxcb/libXext/libXrender/libXinerama/libXcursor/
-        // libXft + pango 1.52.2 + cairo 1.18.4 + harfbuzz 8.5.0 +
-        // glib + libxml2, tudo estatico, sem LTO). Fonte:
-        // xorg-build/src/openbox-3.6.1/ (autotools, --disable-xrandr
-        // --disable-startup-notification --disable-session-management).
-        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/openbox")),
-    },
-    InitFile {
         path: "/bin/fvwm",
         // fvwm REAL 2.6.9 (musl estatico, ET_EXEC, -no-pie, stripped,
         // 3,3 MB, base 0x32000000), compilado fora em 2026-12-04 com
@@ -251,22 +758,6 @@ pub static FILES: &[InitFile] = &[
         data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/xorg-data/fvwm-2.6.9/ConfigFvwmDefaults")),
     },
     InitFile {
-        path: "/usr/share/themes/Clearlooks/openbox-3/themerc",
-        // Tema do Openbox: sem ele o openbox morre em "Unable to load
-        // a theme" (RrThemeNew retorna NULL e ele sai com code 1 —
-        // 2026-12-04). Procurado em $XDG_DATA_DIRS/themes (default
-        // /usr/share). Fonte: userland/xorg-data/openbox-3.6.1/ (vendorizado de xorg-build/).
-        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/xorg-data/openbox-3.6.1/Clearlooks/openbox-3/themerc")),
-    },
-    InitFile {
-        path: "/etc/xdg/openbox/rc.xml",
-        // Config do Openbox (default de fabrica): sem ele usa "simple
-        // defaults" (funciona, mas sem tema/rc explicito). Procurado
-        // em $XDG_CONFIG_DIRS/openbox/rc.xml (default /etc/xdg).
-        // Fonte: userland/xorg-data/openbox-3.6.1/rc.xml (vendorizado de xorg-build/).
-        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/xorg-data/openbox-3.6.1/rc.xml")),
-    },
-    InitFile {
         path: "/bin/st",
         // st 0.9.2 (suckless terminal, musl estatico, ET_EXEC, -no-pie,
         // stripped, 2,2 MB), compilado fora em 2026-12-04 com libX11/
@@ -279,16 +770,38 @@ pub static FILES: &[InitFile] = &[
         data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/st")),
     },
     InitFile {
+        path: "/bin/xterm",
+        // Wrapper p/ o FvwmConsole: o fvwm3 executa `xterm -title
+        // FvwmConsole -name FvwmConsole -e FvwmConsoleC` e sem xterm a
+        // janela do console nunca abria (o filho morria com exit 1 no
+        // execvp e o FvwmConsole ficava bloqueado no accept()). O
+        // script traduz -title/-name p/ -t/-n do st e executa o st.
+        // Fonte: userland/xterm.
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/xterm")),
+    },
+    InitFile {
+        path: "/bin/FvwmConsoleC",
+        // Cliente do FvwmConsole (roda dentro do xterm/st e se conecta
+        // de volta ao socket do FvwmConsole em $FVWM_USERDIR). O
+        // FvwmConsole executa `xterm -e FvwmConsoleC`, entao o binario
+        // precisa estar no PATH. Compilado junto com o FvwmConsole
+        // (musl estatico, ET_EXEC, stripped).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/FvwmConsoleC")),
+    },
+    #[cfg(feature = "dev-tests")]
+    InitFile {
         path: "/bin/hello-pie",
-        // TEMP (2026-12-04): teste de ET_DYN static-PIE (sem ld-musl).
+        // Teste de ET_DYN static-PIE (sem ld-musl) — validado no item 8.
         data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/hello-pie")),
     },
+    #[cfg(feature = "dev-tests")]
     InitFile {
         path: "/bin/poptest",
         // TEMP (2026-12-04): teste de popen() p/ diagnosticar o xkbcomp
         // do Xfbdev. Remover quando o X estiver estavel.
         data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/poptest")),
     },
+    #[cfg(feature = "dev-tests")]
     InitFile {
         path: "/bin/pipetest",
         // TEMP (2026-12-04): diagnostico minimo do pipe (popen manual:
@@ -307,15 +820,117 @@ pub static FILES: &[InitFile] = &[
         path: "/bin/busybox",
         data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/busybox")),
     },
+    #[cfg(feature = "dev-tests")]
     InitFile {
         path: "/bin/dynhello",
         data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/dynhello")),
+    },
+    #[cfg(feature = "dev-tests")]
+    InitFile {
+        path: "/bin/dyntest",
+        // Teste de binario DINAMICO maior (item 8): PIE musl com
+        // malloc em volume, printf, strings, qsort, getenv, errno.
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/dyntest")),
+    },
+    #[cfg(feature = "dev-tests")]
+    InitFile {
+        path: "/bin/dltest",
+        // Teste de dlopen de .so de plugin (MATE Etapa 1): loader
+        // PIE musl que carrega /lib/libdlplug.so em runtime, resolve
+        // simbolos (funcao, dado, TLS), chama, faz dlclose e recarrega.
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/dltest")),
+    },
+    #[cfg(feature = "dev-tests")]
+    InitFile {
+        path: "/lib/libdlplug.so",
+        // Plugin .so do dltest (MATE Etapa 1). NEEDED "libc.so"
+        // (o ld-musl resolve p/ ele mesmo).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/libdlplug.so")),
+    },
+    #[cfg(feature = "dev-tests")]
+    InitFile {
+        path: "/bin/linuxtest",
+        // Teste da camada Linux §8 (Fase 2 item 9): sinais de verdade,
+        // eventfd/timerfd/signalfd/inotify, preadv/pwritev, prctl,
+        // rlimits, getrusage, sched_*.
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/linuxtest")),
     },
     InitFile {
         path: "/bin/gb",
         // Emulador Game Boy (Peanut-GB, musl estatico, ET_EXEC) — teste
         // da compatibilidade Linux (§8): ELF, ROM, /dev/fb0, input.
         data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/gb")),
+    },
+    InitFile {
+        path: "/bin/gbx",
+        // Emulador Game Boy como cliente X (Fase 6 item 35): janela
+        // 640x576 com XPutImage + teclado pela janela. O /bin/gb em
+        // tela cheia no fb0 continua como fallback/teste sem X.
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/gbx")),
+    },
+    #[cfg(feature = "dev-tests")]
+    InitFile {
+        path: "/bin/fbowner",
+        // Diagnostico do dono do display (correcao gb/gbx,
+        // 2026-12-08): imprime o pid do dono via ioctl
+        // FB_OWNER_QUERY (0x460A), ou 0 se livre.
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/fbowner.elf")),
+    },
+    InitFile {
+        path: "/bin/fm",
+        // Gerenciador de arquivos (Fase 7 item 20): cliente X
+        // (musl estatico, libX11, base 0x32200000).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/fm")),
+    },
+    InitFile {
+        path: "/bin/imgview",
+        // Visualizador/editor de imagens (Fase 7 item 20): cliente X
+        // (musl estatico, libX11 + stb_image, base 0x32400000).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/imgview")),
+    },
+    InitFile {
+        path: "/bin/web",
+        // Navegador de texto (Fase 7 item 20): cliente X (musl
+        // estatico, libX11, base 0x32A00000). HTTP + DNS-over-TCP.
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/web")),
+    },
+    InitFile {
+        path: "/bin/vidplay",
+        // Player de video (Fase 7 item 20): cliente X (musl
+        // estatico, libX11, base 0x32C00000). Formato ORRV.
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/vidplay")),
+    },
+    InitFile {
+        path: "/bin/wavplay",
+        // Player de musica WAV (Fase 7 item 20): musl estatico
+        // (base 0x33200000), reamostra p/ 48 kHz no /dev/dsp.
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/wavplay")),
+    },
+    #[cfg(feature = "dev-tests")]
+    InitFile {
+        path: "/bin/appstest",
+        // Teste headless dos apps (Fase 7 item 20): musl estatico
+        // (base 0x32E00000). WAV/PNG/FS/WEB/VID sem janela.
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/appstest")),
+    },
+    InitFile {
+        path: "/music/test.wav",
+        // Melodia de teste 44,1 kHz S16 stereo, 4 s (440/660/880/550
+        // Hz) — gerada no host por tools/genmedia.py. O /dev/dsp so
+        // aceita 48 kHz: o wavplay tem que reamostrar.
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/test.wav")),
+    },
+    InitFile {
+        path: "/video/test.ovv",
+        // Video de teste ORRV 160x120 RGB24, 12 fps, 5 s (60 frames),
+        // testsrc do ffmpeg — gerado no host por tools/genmedia.py.
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/test.ovv")),
+    },
+    InitFile {
+        path: "/video/test.wav",
+        // Audio do video de teste: 440 Hz 2,5 s + 880 Hz 2,5 s,
+        // 44,1 kHz S16 stereo — tools/genmedia.py.
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/test-vid.wav")),
     },
     InitFile {
         path: "/bin/wallpaper",
@@ -332,21 +947,32 @@ pub static FILES: &[InitFile] = &[
         // Foco inicial do desktop (warp do ponteiro + XSetInputFocus).
         data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/xfocus")),
     },
+    #[cfg(feature = "dev-tests")]
     InitFile {
         path: "/bin/xevtest",
         // Diagnostico do teclado X (grab + imprime keycodes). Teste.
         data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/xevtest")),
     },
+    #[cfg(feature = "dev-tests")]
+    InitFile {
+        path: "/bin/xptr",
+        // Diagnostico do mouse: registra a posicao do ponteiro do X
+        // (XQueryPointer) em /home/xptr.log. Teste.
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/xptr")),
+    },
+    #[cfg(feature = "dev-tests")]
     InitFile {
         path: "/bin/xkeypty",
         // Diagnostico: cliente X minimo p/ isolar a digitacao no st.
         data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/xkeypty")),
     },
+    #[cfg(feature = "dev-tests")]
     InitFile {
         path: "/bin/ximtest",
         // Diagnostico do XIM (XOpenIM/XCreateIC). Teste.
         data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/ximtest")),
     },
+    #[cfg(feature = "dev-tests")]
     InitFile {
         path: "/bin/ptyio",
         // Teste do caminho de dados do pty (master->slave->cat).
@@ -1546,6 +2172,810 @@ pub static FILES: &[InitFile] = &[
         path: "/usr/share/X11/xkb/types/pc",
         data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/xkb/types/pc")),
     },
+    InitFile {
+        path: "/bin/coreutils",
+        // Ferramentas de terminal (Fase 7 item 32): musl estatico.
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/coreutils")),
+    },
+    InitFile {
+        path: "/bin/bash",
+        // Ferramentas de terminal (Fase 7 item 32): musl estatico.
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/bash")),
+    },
+    InitFile {
+        path: "/bin/nano",
+        // Ferramentas de terminal (Fase 7 item 32): musl estatico.
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/nano")),
+    },
+    InitFile {
+        path: "/bin/git",
+        // Ferramentas de terminal (Fase 7 item 32): musl estatico.
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/git")),
+    },
+    InitFile {
+        path: "/bin/tmux",
+        // Ferramentas de terminal (Fase 7 item 32): musl estatico.
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/tmux")),
+    },
+    InitFile {
+        path: "/bin/man",
+        // Ferramentas de terminal (Fase 7 item 32): musl estatico.
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/man.elf")),
+    },
+    #[cfg(feature = "dev-tests")]
+    InitFile {
+        path: "/bin/toolstest",
+        // Ferramentas de terminal (Fase 7 item 32): musl estatico.
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/toolstest.elf")),
+    },
+    #[cfg(feature = "dev-tests")]
+    InitFile {
+        path: "/bin/cleanisotest",
+        // Fase 9 item 36: verifica se a ISO tem (dev) ou nao tem
+        // (limpa) os programas de teste em /bin.
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/cleanisotest.elf")),
+    },
+    #[cfg(feature = "dev-tests")]
+    InitFile {
+        path: "/bin/sptest",
+        // Diagnostico do socketpair + fork + daemon (item 32, tmux).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/sptest")),
+    },
+    #[cfg(feature = "dev-tests")]
+    InitFile {
+        path: "/bin/spdiag3",
+        // Diagnostico da escrita do cliente tmux (item 32): sendmsg
+        // em lotes com varios iovecs + SCM_RIGHTS e corpo de 9635
+        // bytes, com o daemon neto lento (anel de 4 KB enche).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/spdiag3")),
+    },
+    #[cfg(feature = "dev-tests")]
+    InitFile {
+        path: "/bin/spdiag2",
+        // Diagnostico do padrao do cliente tmux (item 32): poll +
+        // read no socketpair enquanto o daemon neto ainda esta
+        // subindo (lento) — poe a prova o peer_alive/poll.
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/spdiag2")),
+    },
+    #[cfg(feature = "dev-tests")]
+    InitFile {
+        path: "/bin/spdiag4",
+        // Diagnostico do padrao do cliente tmux (item 32): (A) o
+        // poll volta a reportar POLLOUT depois que o anel de 4 KB
+        // enche e e drenado (fill/drain + wrap, 20x); (B) rajada
+        // sincrona de ~6,1 KB em ~90 iovecs + 49 bytes ("comando")
+        // enviados SO via poll(POLLIN|POLLOUT), como o EV_WRITE do
+        // libevent — o MSG_COMMAND do tmux so sai por esse caminho.
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/spdiag4")),
+    },
+    #[cfg(feature = "dev-tests")]
+    InitFile {
+        path: "/bin/spdiag4-bad",
+        // Regressao do loader (item 32, 2026-12-09): o MESMO
+        // spdiag4 linkado em 0x3f600000, cujo .data cai em
+        // 0x3f805f70 — dentro da janela MMIO do xHCI (PD idx 508).
+        // Antes do fix o loader o carregava pela metade (o .bss
+        // ficava sobre o MMIO e o `__init_libc` morria com 139);
+        // agora o execve falha limpo (o toolstest espera rc=127 +
+        // "execve falhou"). Binario gerado junto com o spdiag4.
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/spdiag4-bad")),
+    },
+    #[cfg(feature = "dev-tests")]
+    InitFile {
+        path: "/bin/spdiag5",
+        // Diagnostico do epoll do kernel (item 32): ADD + wait +
+        // DEL + ADD + wait + MOD + wait com epoll cru, sem o
+        // libevent — distingue epoll do kernel do uso do libevent.
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/spdiag5")),
+    },
+    #[cfg(feature = "dev-tests")]
+    InitFile {
+        path: "/bin/spdiag6",
+        // Diagnostico do poll() com peer fechado (item 32): o
+        // evtest2 despacha certo mas o timer nunca dispara depois
+        // que o peer fecha — isola se o poll do kernel volta com
+        // HUP, volta no timeout, ou trava nesse caso.
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/spdiag6")),
+    },
+    #[cfg(feature = "dev-tests")]
+    InitFile {
+        path: "/bin/spdiag7",
+        // Diagnostico do tempo do poll() com timeout (item 32):
+        // o heartbeat do evtest2 prova que o processo esta vivo
+        // e o relogio anda (1 print/s), mas o timer de 5 s nunca
+        // dispara. Hipotese: o poll() conta o timeout em
+        // iteracoes de scheduler() (do_poll_inner: max_iter =
+        // timeout_ms/10+1) e cada yield leva ~1 s de guest sob
+        // carga — um timeout de 5 s levaria ~500 s de guest.
+        // Mede poll() sem fd pronto, timeouts 100/1000/2000 ms.
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/spdiag7")),
+    },
+    #[cfg(feature = "dev-tests")]
+    InitFile {
+        path: "/bin/spdiag8",
+        // Diagnostico do fcntl O_NONBLOCK (item 32): a corrida
+        // 21 do evtest2 abortou (rc=-6) no assert do libevent
+        // (event.c:385) — fcntl(F_GETFL) nao devolve O_NONBLOCK
+        // num fd que o libevent acabou de por em nao-bloqueante.
+        // Se o O_NONBLOCK nao pega, os fds do tmux ficam
+        // bloqueantes e um read/write no callback trava o loop.
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/spdiag8")),
+    },
+    #[cfg(feature = "dev-tests")]
+    InitFile {
+        path: "/bin/vintrtest",
+        // Validacao direta do VINTR->SIGINT no pty (item 32):
+        // openpty + filho `sleep 60` no slave; o pai escreve
+        // 0x03 no master e espera o filho morrer por SIGINT.
+        // Sem X/st/QMP (o dbg-vintr.py via QMP e inconclusivo:
+        // os dois PNGs sairam identicos, sem VINTR-OK).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/vintrtest")),
+    },
+    #[cfg(feature = "dev-tests")]
+    InitFile {
+        path: "/bin/evtest",
+        // Diagnostico do event_reinit do libevent (item 32, tmux).
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/evtest")),
+    },
+    #[cfg(feature = "dev-tests")]
+    InitFile {
+        path: "/bin/evtest2",
+        // Diagnostico do EV_WRITE do libevent (item 32): replica a
+        // forma do cliente tmux (rajada + comando so via EV_WRITE,
+        // re-registro del/set/add, evento de sinal, timer 20 s)
+        // sem o proc.c do tmux — distingue backend poll do
+        // libevent de proc.c.
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/evtest2")),
+    },
+    #[cfg(feature = "dev-tests")]
+    InitFile {
+        path: "/bin/tmuxdiag",
+        // Diagnostico passo a passo do server_start do tmux (item
+        // 32): replica daemon + clear_signals + event_reinit +
+        // socket + poll e diz onde o servidor trava.
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/build/tmuxdiag")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/appstest.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/appstest.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/arch.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/arch.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/b2sum.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/b2sum.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/base32.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/base32.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/base64.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/base64.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/basename.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/basename.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/basenc.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/basenc.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/bash.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/bash.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/bashbug.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/bashbug.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/builtins.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/builtins.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/cat.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/cat.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/chcon.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/chcon.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/chgrp.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/chgrp.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/chmod.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/chmod.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/chown.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/chown.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/chroot.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/chroot.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/cksum.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/cksum.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/comm.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/comm.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/coreutils.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/coreutils.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/cp.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/cp.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/csplit.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/csplit.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/cut.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/cut.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/date.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/date.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/dd.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/dd.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/df.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/df.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/dir.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/dir.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/dircolors.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/dircolors.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/dirname.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/dirname.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/du.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/du.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/echo.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/echo.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/env.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/env.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/expand.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/expand.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/expr.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/expr.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/factor.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/factor.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/false.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/false.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/fm.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/fm.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/fmt.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/fmt.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/fold.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/fold.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/gbx.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/gbx.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/git-add.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/git-add.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/git-archive.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/git-archive.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/git-bisect.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/git-bisect.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/git-blame.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/git-blame.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/git-branch.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/git-branch.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/git-checkout.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/git-checkout.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/git-cherry-pick.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/git-cherry-pick.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/git-clean.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/git-clean.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/git-clone.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/git-clone.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/git-commit.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/git-commit.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/git-config.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/git-config.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/git-describe.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/git-describe.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/git-diff.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/git-diff.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/git-fetch.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/git-fetch.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/git-gc.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/git-gc.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/git-init.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/git-init.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/git-log.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/git-log.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/git-ls-files.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/git-ls-files.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/git-merge.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/git-merge.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/git-mv.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/git-mv.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/git-pull.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/git-pull.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/git-push.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/git-push.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/git-rebase.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/git-rebase.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/git-remote.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/git-remote.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/git-reset.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/git-reset.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/git-restore.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/git-restore.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/git-revert.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/git-revert.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/git-rm.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/git-rm.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/git-show.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/git-show.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/git-stash.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/git-stash.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/git-status.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/git-status.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/git-submodule.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/git-submodule.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/git-switch.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/git-switch.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/git-tag.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/git-tag.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/git-worktree.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/git-worktree.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/git.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/git.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/groups.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/groups.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/head.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/head.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/hostid.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/hostid.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/hostname.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/hostname.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/id.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/id.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/imgview.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/imgview.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/install.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/install.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/join.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/join.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/kill.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/kill.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/link.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/link.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/ln.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/ln.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/logname.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/logname.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/ls.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/ls.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/man.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/man.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/md5sum.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/md5sum.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/mkdir.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/mkdir.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/mkfifo.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/mkfifo.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/mknod.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/mknod.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/mktemp.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/mktemp.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/mv.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/mv.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/nano.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/nano.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/nice.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/nice.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/nl.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/nl.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/nohup.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/nohup.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/nproc.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/nproc.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/numfmt.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/numfmt.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/od.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/od.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/paste.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/paste.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/pathchk.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/pathchk.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/pinky.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/pinky.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/pr.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/pr.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/printenv.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/printenv.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/printf.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/printf.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/ptx.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/ptx.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/pwd.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/pwd.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/rbash.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/rbash.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/readlink.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/readlink.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/realpath.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/realpath.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/rm.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/rm.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/rmdir.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/rmdir.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/rnano.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/rnano.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/runcon.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/runcon.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/seq.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/seq.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/sha1sum.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/sha1sum.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/sha224sum.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/sha224sum.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/sha256sum.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/sha256sum.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/sha384sum.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/sha384sum.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/sha512sum.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/sha512sum.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/shred.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/shred.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/shuf.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/shuf.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/sleep.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/sleep.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/sort.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/sort.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/split.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/split.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/stat.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/stat.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/stty.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/stty.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/sum.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/sum.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/sync.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/sync.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/tac.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/tac.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/tail.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/tail.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/tee.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/tee.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/test.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/test.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/timeout.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/timeout.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/tmux.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/tmux.1")),
+    },
+    #[cfg(feature = "dev-tests")]
+    InitFile {
+        path: "/usr/share/man/man1/toolstest.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/toolstest.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/touch.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/touch.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/tr.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/tr.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/true.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/true.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/truncate.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/truncate.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/tsort.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/tsort.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/tty.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/tty.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/uname.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/uname.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/unexpand.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/unexpand.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/uniq.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/uniq.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/unlink.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/unlink.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/uptime.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/uptime.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/users.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/users.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/vdir.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/vdir.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/vidplay.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/vidplay.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/wavplay.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/wavplay.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/wc.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/wc.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/web.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/web.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/who.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/who.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/whoami.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/whoami.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/xstart.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/xstart.1")),
+    },
+    InitFile {
+        path: "/usr/share/man/man1/yes.1",
+        data: include_bytes!(concat!(env!("OVSB_OS_ROOT"), "/userland/man/yes.1")),
+    },
 ];
 
 /// Symlinks do BusyBox (applets): caminho -> alvo.
@@ -1554,31 +2984,9 @@ pub static FILES: &[InitFile] = &[
 pub static LINKS: &[(&str, &str)] = &[
     ("/bin/sh", "/bin/busybox"),
     ("/bin/ash", "/bin/busybox"),
-    ("/bin/ls", "/bin/busybox"),
-    ("/bin/cat", "/bin/busybox"),
-    ("/bin/echo", "/bin/busybox"),
-    ("/bin/cp", "/bin/busybox"),
-    ("/bin/mv", "/bin/busybox"),
-    ("/bin/rm", "/bin/busybox"),
-    ("/bin/mkdir", "/bin/busybox"),
-    ("/bin/rmdir", "/bin/busybox"),
-    ("/bin/pwd", "/bin/busybox"),
-    ("/bin/uname", "/bin/busybox"),
-    ("/bin/env", "/bin/busybox"),
-    ("/bin/true", "/bin/busybox"),
-    ("/bin/false", "/bin/busybox"),
-    ("/bin/sleep", "/bin/busybox"),
     ("/bin/ps", "/bin/busybox"),
-    ("/bin/test", "/bin/busybox"),
-    ("/bin/touch", "/bin/busybox"),
     ("/bin/clear", "/bin/busybox"),
     ("/bin/hostname", "/bin/busybox"),
-    ("/bin/date", "/bin/busybox"),
-    ("/bin/whoami", "/bin/busybox"),
-    ("/bin/id", "/bin/busybox"),
-    ("/bin/head", "/bin/busybox"),
-    ("/bin/tail", "/bin/busybox"),
-    ("/bin/wc", "/bin/busybox"),
     ("/bin/grep", "/bin/busybox"),
     ("/bin/find", "/bin/busybox"),
     ("/bin/vi", "/bin/busybox"),
@@ -1588,28 +2996,165 @@ pub static LINKS: &[(&str, &str)] = &[
     ("/bin/mount", "/bin/busybox"),
     ("/bin/umount", "/bin/busybox"),
     ("/bin/free", "/bin/busybox"),
-    ("/bin/uptime", "/bin/busybox"),
-    ("/bin/kill", "/bin/busybox"),
-    ("/bin/su", "/bin/busybox"),
-    ("/bin/login", "/bin/busybox"),
-    ("/bin/chmod", "/bin/busybox"),
-    ("/bin/ln", "/bin/busybox"),
+    // Fase 6 do roadmap, item 28: reboot/poweroff/halt do BusyBox —
+    // sem esses links o `reboot`/`poweroff` digitado no st nao existe
+    // (o applet manda o sinal p/ o PID 1, que desliga/reinicia).
+    ("/bin/reboot", "/bin/busybox"),
+    ("/bin/poweroff", "/bin/busybox"),
+    ("/bin/halt", "/bin/busybox"),
+    // Fase 8 item 30: /bin/login e /bin/su NAO sao mais symlinks do
+    // BusyBox — sao binarios proprios (ver FILES acima). O `su` do
+    // BusyBox nem estava compilado (o symlink era morto).
+    // Log de sistema (Fase 8 item 30): applets do BusyBox p/ o
+    // syslog — o syslogd escuta o /dev/log e escreve /tmp/messages,
+    // o klogd repassa o anel do kernel p/ o syslogd, o logger manda
+    // mensagens p/ o /dev/log. O dmesg ja existia (syslog(2)).
+    ("/bin/logger", "/bin/busybox"),
+    ("/bin/syslogd", "/bin/busybox"),
+    ("/bin/klogd", "/bin/busybox"),
+    // killall/pidof: o `killall -HUP syslogd` descarrega o buffer
+    // do syslogd (o logintest e o harness usam); sem o link o
+    // applet existe no BusyBox mas o shell nao o encontra.
+    ("/bin/killall", "/bin/busybox"),
+    ("/bin/pidof", "/bin/busybox"),
     ("/bin/which", "/bin/busybox"),
     ("/bin/xargs", "/bin/busybox"),
     ("/bin/sed", "/bin/busybox"),
     ("/bin/awk", "/bin/busybox"),
     ("/bin/tar", "/bin/busybox"),
     ("/bin/gzip", "/bin/busybox"),
-    ("/bin/printf", "/bin/busybox"),
-    ("/bin/seq", "/bin/busybox"),
-    ("/bin/yes", "/bin/busybox"),
-    ("/bin/basename", "/bin/busybox"),
-    ("/bin/dirname", "/bin/busybox"),
+    // Ferramentas de terminal (Fase 7 item 32): coreutils
+    // multicall — um binario, dispatch por argv[0]. Estes links
+    // substituem os applets do BusyBox (que era limitado); o VFS
+    // devolve o PRIMEIRO match em LINKS, por isso os links do
+    // BusyBox sobrepostos foram REMOVIDOS, nao so sombreados.
+    // stdbuf nao entra: precisa de libstdbuf.so (LD_PRELOAD),
+    // impossivel estatico. install e alias de ginstall no binario.
+    // hostname e arch nao existem no single-binary do coreutils:
+    // hostname continua no BusyBox; arch nao existe (use uname -m).
+    ("/bin/[", "/bin/coreutils"),
+    ("/bin/b2sum", "/bin/coreutils"),
+    ("/bin/base32", "/bin/coreutils"),
+    ("/bin/base64", "/bin/coreutils"),
+    ("/bin/basename", "/bin/coreutils"),
+    ("/bin/basenc", "/bin/coreutils"),
+    ("/bin/cat", "/bin/coreutils"),
+    ("/bin/chcon", "/bin/coreutils"),
+    ("/bin/chgrp", "/bin/coreutils"),
+    ("/bin/chmod", "/bin/coreutils"),
+    ("/bin/chown", "/bin/coreutils"),
+    ("/bin/chroot", "/bin/coreutils"),
+    ("/bin/cksum", "/bin/coreutils"),
+    ("/bin/comm", "/bin/coreutils"),
+    ("/bin/cp", "/bin/coreutils"),
+    ("/bin/csplit", "/bin/coreutils"),
+    ("/bin/cut", "/bin/coreutils"),
+    ("/bin/date", "/bin/coreutils"),
+    ("/bin/dd", "/bin/coreutils"),
+    ("/bin/df", "/bin/coreutils"),
+    ("/bin/dir", "/bin/coreutils"),
+    ("/bin/dircolors", "/bin/coreutils"),
+    ("/bin/dirname", "/bin/coreutils"),
+    ("/bin/du", "/bin/coreutils"),
+    ("/bin/echo", "/bin/coreutils"),
+    ("/bin/env", "/bin/coreutils"),
+    ("/bin/expand", "/bin/coreutils"),
+    ("/bin/expr", "/bin/coreutils"),
+    ("/bin/factor", "/bin/coreutils"),
+    ("/bin/false", "/bin/coreutils"),
+    ("/bin/fmt", "/bin/coreutils"),
+    ("/bin/fold", "/bin/coreutils"),
+    ("/bin/ginstall", "/bin/coreutils"),
+    ("/bin/groups", "/bin/coreutils"),
+    ("/bin/head", "/bin/coreutils"),
+    ("/bin/hostid", "/bin/coreutils"),
+    ("/bin/id", "/bin/coreutils"),
+    ("/bin/join", "/bin/coreutils"),
+    ("/bin/kill", "/bin/coreutils"),
+    ("/bin/link", "/bin/coreutils"),
+    ("/bin/ln", "/bin/coreutils"),
+    ("/bin/logname", "/bin/coreutils"),
+    ("/bin/ls", "/bin/coreutils"),
+    ("/bin/md5sum", "/bin/coreutils"),
+    ("/bin/mkdir", "/bin/coreutils"),
+    ("/bin/mkfifo", "/bin/coreutils"),
+    ("/bin/mknod", "/bin/coreutils"),
+    ("/bin/mktemp", "/bin/coreutils"),
+    ("/bin/mv", "/bin/coreutils"),
+    ("/bin/nice", "/bin/coreutils"),
+    ("/bin/nl", "/bin/coreutils"),
+    ("/bin/nohup", "/bin/coreutils"),
+    ("/bin/nproc", "/bin/coreutils"),
+    ("/bin/numfmt", "/bin/coreutils"),
+    ("/bin/od", "/bin/coreutils"),
+    ("/bin/paste", "/bin/coreutils"),
+    ("/bin/pathchk", "/bin/coreutils"),
+    ("/bin/pinky", "/bin/coreutils"),
+    ("/bin/pr", "/bin/coreutils"),
+    ("/bin/printenv", "/bin/coreutils"),
+    ("/bin/printf", "/bin/coreutils"),
+    ("/bin/ptx", "/bin/coreutils"),
+    ("/bin/pwd", "/bin/coreutils"),
+    ("/bin/readlink", "/bin/coreutils"),
+    ("/bin/realpath", "/bin/coreutils"),
+    ("/bin/rm", "/bin/coreutils"),
+    ("/bin/rmdir", "/bin/coreutils"),
+    ("/bin/runcon", "/bin/coreutils"),
+    ("/bin/seq", "/bin/coreutils"),
+    ("/bin/sha1sum", "/bin/coreutils"),
+    ("/bin/sha224sum", "/bin/coreutils"),
+    ("/bin/sha256sum", "/bin/coreutils"),
+    ("/bin/sha384sum", "/bin/coreutils"),
+    ("/bin/sha512sum", "/bin/coreutils"),
+    ("/bin/shred", "/bin/coreutils"),
+    ("/bin/shuf", "/bin/coreutils"),
+    ("/bin/sleep", "/bin/coreutils"),
+    ("/bin/sort", "/bin/coreutils"),
+    ("/bin/split", "/bin/coreutils"),
+    ("/bin/stat", "/bin/coreutils"),
+    ("/bin/stty", "/bin/coreutils"),
+    ("/bin/sum", "/bin/coreutils"),
+    ("/bin/sync", "/bin/coreutils"),
+    ("/bin/tac", "/bin/coreutils"),
+    ("/bin/tail", "/bin/coreutils"),
+    ("/bin/tee", "/bin/coreutils"),
+    ("/bin/test", "/bin/coreutils"),
+    ("/bin/timeout", "/bin/coreutils"),
+    ("/bin/touch", "/bin/coreutils"),
+    ("/bin/tr", "/bin/coreutils"),
+    ("/bin/true", "/bin/coreutils"),
+    ("/bin/truncate", "/bin/coreutils"),
+    ("/bin/tsort", "/bin/coreutils"),
+    ("/bin/tty", "/bin/coreutils"),
+    ("/bin/uname", "/bin/coreutils"),
+    ("/bin/unexpand", "/bin/coreutils"),
+    ("/bin/uniq", "/bin/coreutils"),
+    ("/bin/unlink", "/bin/coreutils"),
+    ("/bin/uptime", "/bin/coreutils"),
+    ("/bin/users", "/bin/coreutils"),
+    ("/bin/vdir", "/bin/coreutils"),
+    ("/bin/wc", "/bin/coreutils"),
+    // Fase 8 item 23: /bin/who NAO e mais um link do coreutils — e
+    // o who proprio do ORRA (le o utmp do ORRA, ver FILES acima).
+    // O who do coreutils lia o utmp do Linux e nao via ninguem.
+    ("/bin/whoami", "/bin/coreutils"),
+    ("/bin/yes", "/bin/coreutils"),
+    ("/bin/install", "/bin/coreutils"),
     // /sys minimo (Fase 7, libdrm): o libdrm faz readlink de
     // .../device/subsystem e espera um alvo terminado em "/pci".
     // O alvo nao precisa existir: so o readlink e usado.
     ("/sys/dev/char/226:0/device/subsystem", "../../../../bus/pci"),
     ("/sys/dev/char/226:128/device/subsystem", "../../../../bus/pci"),
+    // WebKitGTK (Frente 1, run10, 2026-12-11): o binario Release foi
+    // construido com DEVELOPER_MODE off e IGNORA o WEBKIT_EXEC_PATH —
+    // procura os processos no caminho compilado
+    // /usr/local/libexec/webkit2gtk-4.1, que nao existe no initramfs.
+    // Os processos vivem no disco (/home/webkit2gtk-4.1). Sem estes
+    // links o Surf morre com "Unable to spawn a new child process:
+    // Failed to spawn ... WebKitNetworkProcess (No such file or
+    // directory)" (ver /home/surf-stderr.log da run10) e segfaulta.
+    ("/usr/local/libexec/webkit2gtk-4.1/WebKitWebProcess", "/home/webkit2gtk-4.1/WebKitWebProcess"),
+    ("/usr/local/libexec/webkit2gtk-4.1/WebKitNetworkProcess", "/home/webkit2gtk-4.1/WebKitNetworkProcess"),
 ];
 
 /// Procura um arquivo pelo caminho exato. Retorna os bytes ou None.

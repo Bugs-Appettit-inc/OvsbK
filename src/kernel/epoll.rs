@@ -2,7 +2,7 @@
 //!
 //! Subconjunto: level-triggered, só EPOLLIN (leitura) e EPOLLOUT
 //! (escrita, sempre pronto p/ sockets). Sem edge-triggered, sem
-//! EPOLLONESHOT. Max 8 instâncias, max 16 fds por instância.
+//! EPOLLONESHOT. Max 8 instâncias, max 64 fds por instância.
 //! O `epoll_event` do Linux é PACKED (12 bytes): events u32 @+0,
 //! data u64 @+4 (não alinhado — usar read/write_unaligned).
 //!
@@ -32,7 +32,7 @@ pub const EPOLL_CTL_DEL: usize = 2;
 pub const EPOLL_CTL_MOD: usize = 3;
 
 const MAX_INST: usize = 8;
-const MAX_ENTRIES: usize = 16;
+const MAX_ENTRIES: usize = 64;
 
 #[derive(Clone, Copy)]
 struct EpollEntry {
@@ -79,6 +79,13 @@ fn fd_ready(fd: usize) -> (bool, bool) {
             r = socket::readable(e.sock as usize) || socket::has_pending(e.sock as usize);
             w = true; // socket sempre aceita escrita (ring com espaço)
         }
+        Some(e) if e.kind as usize == process::FD_INET => {
+            // AF_INET (Fase 4 item 15): prontidao de verdade (dado no
+            // buffer, handshake no ouvinte, TCP estabelecido p/ escrita).
+            r = crate::net::sock_readable(e.sock as usize)
+                || crate::net::sock_has_pending(e.sock as usize);
+            w = crate::net::sock_writable(e.sock as usize);
+        }
         Some(e) if e.kind as usize == process::FD_INPUT_EVENT1 => {
             r = mouse::MOUSE.raw_available();
         }
@@ -92,8 +99,32 @@ fn fd_ready(fd: usize) -> (bool, bool) {
             r = true;
             w = true;
         }
+        Some(e)
+            if e.kind as usize == process::FD_EVENTFD
+                || e.kind as usize == process::FD_TIMERFD
+                || e.kind as usize == process::FD_SIGNALFD
+                || e.kind as usize == process::FD_INOTIFY =>
+        {
+            // eventfd/timerfd/signalfd/inotify (item 9): prontidao
+            // de verdade (contador, expiracao, sinal, IN_IGNORED).
+            let (rr, ww) = unsafe { crate::fdobj::ready(e.sock as usize) };
+            r = rr;
+            w = ww;
+        }
         Some(e) if e.kind as usize == process::FD_DIR => {
             r = true;
+        }
+        Some(e) if e.kind as usize == process::FD_SND => {
+            // Som AC97 (item 16): /dev/dsp so escreve — gravavel
+            // quando o anel tem espaco; nunca legivel.
+            r = false;
+            w = crate::drivers::ac97::free_space() > 0;
+        }
+        Some(e) if e.kind as usize == process::FD_USB => {
+            // USB HID (item 17): /dev/usbhid — legivel quando ha
+            // report HID enfileirado; nunca gravavel.
+            r = crate::drivers::xhci::has_report();
+            w = false;
         }
         Some(_) => {
             // Arquivo initramfs / fb0: leitura sempre pronta.
@@ -188,6 +219,26 @@ pub(crate) fn epoll_ctl(epfd: usize, op: usize, fd: usize, event_ptr: usize) -> 
                         return 0;
                     }
                 }
+                // Diagnostico (Fase 10, limite de clientes X): o
+                // Xfbdev usa epoll (ospoll) e ignora o retorno do
+                // ospoll_add — se a tabela encher, o cliente aceito
+                // nunca e registrado e trava no XOpenDisplay sem
+                // nenhum erro visivel. Sem este print ninguem saberia.
+                // A lista de fds mostra o que esta ocupando a tabela
+                // (ouvinte + pipe do input thread + clientes + ...).
+                crate::serial_write_str("[EPOLL] ENOSPC inst=");
+                crate::serial_write_num(inst_idx);
+                crate::serial_write_str(" fd=");
+                crate::serial_write_num(fd);
+                crate::serial_write_str(" (max 64) fds=");
+                for e in EPOLLS[inst_idx].entries.iter() {
+                    if e.used {
+                        crate::serial_write_num(e.fd);
+                        crate::serial_write_str(",");
+                    }
+                }
+                crate::serial_write_str("\n");
+                crate::socket::print_census();
                 errno(-28) // ENOSPC
             }
             EPOLL_CTL_DEL => {
@@ -228,7 +279,7 @@ pub(crate) fn epoll_wait(
     timeout_ms: usize,
 ) -> usize {
     // maxevents: o teto e o buffer do chamador, nao a tabela de fds
-    // registrados (max 16 entradas por instancia — o loop abaixo nunca
+    // registrados (max 64 entradas por instancia — o loop abaixo nunca
     // retorna mais do que isso). O Xfbdev passa MAX_EVENTS=256
     // (os/ospoll.c); o teto antigo de 64 devolvia EINVAL e o
     // WaitForSomething() do X girava em loop imprimindo
@@ -258,6 +309,9 @@ pub(crate) fn epoll_wait(
     };
     let max_iter = if timeout == 0 { 1 } else { timeout / 10 + 1 };
     for _ in 0..max_iter {
+        // Drena a rede (item 15): idem ao do_poll_inner — sem isso o
+        // epoll_wait nunca ve dado de rede chegar.
+        crate::net::net_poll();
         let mut n = 0;
         unsafe {
             if !EPOLLS[inst_idx].used {
@@ -286,6 +340,11 @@ pub(crate) fn epoll_wait(
         }
         if timeout == 0 {
             break;
+        }
+        // Sinal com handler pendente: -EINTR (o hook de retorno
+        // entrega o sinal). Fatal: morre aqui.
+        if unsafe { crate::syscall::check_blocked() } {
+            return errno(-4);
         }
         // Cede a CPU (cooperativo) e tenta de novo.
         unsafe {

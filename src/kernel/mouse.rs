@@ -19,6 +19,10 @@ use spin::Mutex;
 
 /// Resolução do desktop esperada para o cursor. A posição é absoluta e
 /// limitada para o compositor nunca receber coordenadas negativas.
+/// E o DEFAULT: o driver virtio-gpu atualiza p/ o tamanho real do
+/// display via `set_screen_size` (2026-12-08 — sem isso, num display
+/// maior que 1280x800, o delta evdev zerava na borda do teto antigo e
+/// o cursor do X congelava).
 pub const SCREEN_WIDTH: i32 = 1280;
 pub const SCREEN_HEIGHT: i32 = 800;
 
@@ -65,9 +69,14 @@ pub struct MouseState {
 /// Pacote PS/2 completo, ja traduzido p/ deltas de tela.
 /// Devolvido por `process_byte` quando o 3o byte fecha o pacote;
 /// o driver (ps2_mouse.rs) empurra os eventos evdev a partir dele.
-/// `dx`/`dy` sao deltas de tela (dy positivo = para baixo, como o
-/// REL_Y do evdev) ja com o clamp aplicado; `old`/`new` sao os
-/// botoes antes/depois do pacote.
+/// `dx`/`dy` sao deltas de tela CRUS (dy positivo = para baixo, como o
+/// REL_Y do evdev) — sem clamp: o evdev e RELATIVO e quem owns o
+/// ponteiro e o X, que faz o clamp dele. O estado absoluto interno
+/// (m.x/m.y, p/ `get_state`/selftest) continua clampado, mas NAO pode
+/// vazar p/ o delta: quando ele batia na borda e o ponteiro do X ainda
+/// estava no meio da tela, o delta zerava e o cursor congelava na
+/// "parede invisivel" (o X acelera ~2x e o xfocus da warp, entao as
+/// duas posicoes divergem). `old`/`new` sao os botoes antes/depois.
 #[derive(Clone, Copy, Debug)]
 pub struct MousePacket {
     pub dx: i32,
@@ -87,6 +96,8 @@ pub struct Mouse {
 struct Inner {
     x: i32,
     y: i32,
+    screen_w: i32,
+    screen_h: i32,
     buttons: MouseButtons,
     present: bool,
     overflow: bool,
@@ -107,6 +118,8 @@ impl Mouse {
             inner: Mutex::new(Inner {
                 x: SCREEN_WIDTH / 2,
                 y: SCREEN_HEIGHT / 2,
+                screen_w: SCREEN_WIDTH,
+                screen_h: SCREEN_HEIGHT,
                 buttons: MouseButtons {
                     left: false,
                     middle: false,
@@ -128,8 +141,8 @@ impl Mouse {
     /// I/O do controlador).
     pub fn reset(&self) {
         let mut m = self.inner.lock();
-        m.x = SCREEN_WIDTH / 2;
-        m.y = SCREEN_HEIGHT / 2;
+        m.x = m.screen_w / 2;
+        m.y = m.screen_h / 2;
         m.buttons = MouseButtons::default();
         m.present = false;
         m.overflow = false;
@@ -137,6 +150,20 @@ impl Mouse {
         m.packet_cycle = 0;
         m.raw_head = 0;
         m.raw_tail = 0;
+    }
+
+    /// Atualiza o tamanho do display p/ o clamp do cursor (chamado
+    /// pelo driver virtio-gpu apos o clamp do display). Valores
+    /// invalidos sao ignorados (mantem o anterior).
+    pub fn set_screen_size(&self, w: i32, h: i32) {
+        if w <= 0 || h <= 0 {
+            return;
+        }
+        let mut m = self.inner.lock();
+        m.screen_w = w;
+        m.screen_h = h;
+        m.x = Self::clamp(m.x, 0, w - 1);
+        m.y = Self::clamp(m.y, 0, h - 1);
     }
 
     /// Marca o mouse como presente (o driver i8042 chama após o init).
@@ -185,10 +212,16 @@ impl Mouse {
         let dy = if flags & 0x20 != 0 { y_byte - 256 } else { y_byte };
 
         let old = m.buttons;
-        let old_x = m.x;
-        let old_y = m.y;
-        m.x = Self::clamp(m.x + dx, 0, SCREEN_WIDTH - 1);
-        m.y = Self::clamp(m.y - dy, 0, SCREEN_HEIGHT - 1);
+        // O estado absoluto interno continua clampado (p/ get_state e
+        // selftest), mas o pacote devolve os deltas CRUS: o evdev e
+        // RELATIVO e o X (dono do ponteiro) faz o clamp dele. Devolver o
+        // delta clampado era a "parede invisivel" — quando m.x/m.y batia
+        // na borda e o ponteiro do X ainda estava no meio da tela, o
+        // delta zerava e o cursor congelava (repro: fase E lenta +800
+        // so moveu +639, o resto foi comido pelo clamp; ver
+        // tests/dbg-mouse-wall.py e prints/mouse-wall/xptr-run2.log).
+        m.x = Self::clamp(m.x + dx, 0, m.screen_w - 1);
+        m.y = Self::clamp(m.y - dy, 0, m.screen_h - 1);
         m.buttons = MouseButtons {
             left: flags & 0x01 != 0,
             middle: flags & 0x04 != 0,
@@ -196,8 +229,8 @@ impl Mouse {
         };
         m.overflow = false;
         Some(MousePacket {
-            dx: m.x - old_x,
-            dy: m.y - old_y,
+            dx,
+            dy: -dy,
             old,
             new: m.buttons,
         })

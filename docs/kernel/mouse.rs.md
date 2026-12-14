@@ -19,7 +19,21 @@
 - `apply_packet()` — bits 6/7 do primeiro byte indicam overflow: o estado **não**
   muda, `overflow` liga e `overflow_count` incrementa. Caso contrário:
   `dx`/`dy` em complemento de dois (bit 4/5 = sinal), `x += dx`, `y -= dy`,
-  com clamp em `[0, SCREEN_WIDTH-1]` / `[0, SCREEN_HEIGHT-1]`.
+  com clamp em `[0, screen_w-1]` / `[0, screen_h-1]` (o tamanho do display
+  real, via `set_screen_size()` — o default e `SCREEN_WIDTH/HEIGHT` =
+  1280x800) **so p/ o estado interno** (`get_state`/selftest). O delta
+  devolvido no `MousePacket` e CRU, sem clamp: o evdev e RELATIVO e quem
+  owns o ponteiro e o X, que faz o clamp dele. Antes o delta era calculado
+  DA POSICAO LIMITADA — e quando ela batia na borda e o ponteiro do X ainda
+  estava no meio da tela, o delta zerava e o cursor congelava na "parede
+  invisivel" (bug 2026-12-10, repro `tests/dbg-mouse-wall.py`: fase lenta
+  +800 so moveu +639; fix: devolver `dx`/`-dy` crus). O clamp no teto
+  antigo ja tinha causado o mesmo sintoma em x=1280 num display maior
+  (2026-12-08).
+- `set_screen_size(w, h)` — chamado pelo driver virtio-gpu apos o clamp
+  do display; valores invalidos sao ignorados; a posicao atual e
+  re-limitada ao novo tamanho. O `selftest()` roda ANTES do virtio-gpu,
+  entao sempre ve o default 1280x800 (`pacote1 x=650 y=395`).
 - `MouseState` expõe `x`, `y`, `buttons`, `overflow`, `present`, `overflow_count`.
 - `read_raw()` devolve os bytes crus na ordem de chegada (buffer circular de 256).
 - Estado global `MOUSE`, protegido por `spin::Mutex` (kernel single-thread).

@@ -23,6 +23,7 @@ use core::panic::PanicInfo;
 mod memory;
 mod mouse;
 mod paging;
+mod addrspace; // Fase 1 (roadmap): espacos de endereco por processo
 
 #[path = "../drivers/mod.rs"]
 mod drivers;
@@ -31,14 +32,27 @@ mod drivers;
 #[path = "../compat/mod.rs"]
 mod compat;
 mod anon;
+mod block; // Fase 3 item 11: camada de bloco (/dev/vda)
+mod caps; // Fase 8 item 34: capabilities POSIX
+mod ext2; // Fase 3 item 12: ext2 gravavel (/home)
+mod font16; // Fase 11: fonte bitmap 16 px p/ a tela de panico
+mod mbr; // Fase 11: parser de MBR (particao de dados do pendrive)
+mod net; // Fase 4 item 15: pilha TCP/IP (virtio-net)
 mod drm; // Fase 7: DRM minimo (/dev/dri/card0, virgl)
 mod epoll;
+mod fdobj; // Fase 2 item 9: objetos de fd (eventfd/timerfd/signalfd/inotify)
 mod idt;
 mod initramfs;
 mod input; // evdev (struct input_event) p/ o X: event0/event1
 mod keyboard;
+mod klog; // Fase 8 item 30: anel de log do kernel (syslog(2)/dmesg)
+mod namespaces; // Fase 8 item 34: namespaces UTS e de montagem
 mod process;
 mod pty;
+mod procfs; // Fase 6 item 29: /proc (processos, memoria, devices)
+mod sysfs; // Fase 6 item 29: /sys dinamico (arvore de dispositivos)
+mod reboot; // Fase 6 item 28: reboot/poweroff (syscall Linux 169)
+mod seccomp; // Fase 8 item 34: seccomp strict + filter (cBPF)
 mod socket;
 mod syscall;
 mod tss;
@@ -81,7 +95,10 @@ fn serial_init() {
 }
 
 /// Escreve um byte no COM1 com polling do LSR bit 5 (THRE).
+/// Todo byte do kernel entra tambem no anel de log (klog.rs, Fase 8
+/// item 30) — e o que o `dmesg` le via syslog(2).
 pub(crate) fn serial_write_byte(byte: u8) {
+    crate::klog::push_byte(byte);
     unsafe {
         // Aguarda a UART aceitar o byte (transmitter holding empty).
         while {
@@ -159,8 +176,24 @@ fn serial_write_i32(value: i32) {
 /// Abre a COM1 para o protocolo interno do boot.asm (`extern serial_putchar`).
 /// Chamado com o byte ASCII em `edi` antes de kmain (markers 'B'/'K').
 /// Outb puro (sem init): funciona tambem em modo 32-bit, antes do Long Mode.
+///
+/// ATENCAO (bug de raiz, Fase 8 item 30, 2026-12-07): esta funcao NAO
+/// pode alimentar o anel de log (`klog::push_byte`) — o boot.asm a
+/// chama ainda em modo 32-bit, e o codigo 64-bit do push (atomics do
+/// spin::Mutex + acesso ao estatico de 64 KiB) executado em 32-bit
+/// trava: o boot imprimia so o 'B' e nunca chegava no 'K'/kmain.
+/// O anel e alimentado so por `serial_write_byte` (modo 64-bit, a
+/// partir do kmain); os markers 'B'/'K' ficam fora do dmesg — sao
+/// marcadores de boot, nao conteudo de log.
 #[no_mangle]
 pub extern "C" fn serial_putchar(c: u8) {
+    unsafe { outb(COM1, c) };
+}
+
+/// Escreve um byte cru no COM1, SEM alimentar o anel de log.
+/// Uso: saida de userspace (stdout/stderr do processo, eco do
+/// teclado) — no Linux isso nao e printk e nao aparece no dmesg.
+pub(crate) fn serial_outb_raw(c: u8) {
     unsafe { outb(COM1, c) };
 }
 
@@ -197,36 +230,59 @@ pub extern "C" fn kmain(_magic: u32, mb_info: u32) -> ! {
     serial_write_hex(x);
     serial_write_str(")\n");
 
+    // Auto-teste do heap (item 7 do roadmap): aloca/libera padroes e
+    // valida tiling + free-list. Panico aqui, no boot, com a causa na
+    // cara — melhor que corrupcao silenciosa no meio do desktop.
+    memory::GLOBAL_ALLOCATOR.heap_selftest();
+
     // ── Fase 2 (lógica pura): decodificador de pacotes PS/2 do mouse ──
     mouse::MOUSE.selftest();
 
     // ── Fase 3: processos, TSS, IDT, syscalls (nativo + Linux) ──
     unsafe {
         process::process_init();
+        // Fase 8 item 34: namespaces (o slot 0 nasce com o init).
+        namespaces::init();
 
-        // Threads do kernel (PID 1 init, PID 2 child) — marcam I1/C2 no serial.
-        let init_p = process::create_process();
-        if init_p.is_null() {
-            panic!("sem PCB p/ init");
-        }
-        (*init_p).regs.rip = init_thread as *const () as usize;
-        core::ptr::copy_nonoverlapping(
-            b"init".as_ptr(),
-            core::ptr::addr_of_mut!((*init_p).name).cast::<u8>(),
-            4,
-        );
-        process::set_current_pid((*init_p).pid);
+        // Fase 1 do roadmap (espacos de endereco por processo): o
+        // alocador de frames le o mapa de RAM do Multiboot2 e o
+        // physmap mapeia a RAM 0..1 GB em 0xFFFF800000000000 em TODOS
+        // os espacos — e como o kernel acessa frames arbitrarios
+        // (copia no fork, carga de ELF, backing de memfd/BO). Tem de
+        // vir ANTES do primeiro spawn_elf (o AddrSpace novo copia o
+        // PML4 do bootstrap, que ja tem o physmap) e antes do
+        // user_test (que usa o espaco legado).
+        crate::addrspace::frame_init(mb_info as usize);
+        crate::addrspace::physmap_init();
 
-        let child_p = process::create_process();
-        if child_p.is_null() {
-            panic!("sem PCB p/ child");
+        // Fase 6 item 28: o PID 1 agora e o /bin/init em userspace
+        // (spawn_elf), nao mais uma thread do kernel. Ele sobe os
+        // servicos (shell + xstart) e reapa os orfaos. Tem de ser o
+        // PRIMEIRO processo criado (pid 1) e vir antes da thread do
+        // kernel. Panico se falhar — sem init nao ha sistema.
+        let init_pid = compat::linux::elf::spawn_elf("/bin/init", &[b"/bin/init"]);
+        if init_pid == 0 {
+            panic!("/bin/init falhou (initramfs/ELF) — sem PID 1");
         }
-        (*child_p).regs.rip = child_thread as *const () as usize;
+        serial_write_str("Fase 6 - init userspace: OK pid=");
+        serial_write_num(init_pid);
+        serial_write_str("\n");
+
+        // Thread do kernel "kpoll" (PID 2): cede a CPU, faz poll do
+        // teclado/mouse/USB e flush periodico do display (o flush era
+        // da antiga init_thread, removida — o PID 1 e o init userspace
+        // agora). Nao ha mais thread "child".
+        let kpoll_p = process::create_process();
+        if kpoll_p.is_null() {
+            panic!("sem PCB p/ kpoll");
+        }
+        (*kpoll_p).regs.rip = kpoll_thread as *const () as usize;
         core::ptr::copy_nonoverlapping(
-            b"child".as_ptr(),
-            core::ptr::addr_of_mut!((*child_p).name).cast::<u8>(),
+            b"kpoll".as_ptr(),
+            core::ptr::addr_of_mut!((*kpoll_p).name).cast::<u8>(),
             5,
         );
+        process::set_current_pid((*kpoll_p).pid);
 
         tss::init();
         idt::init();
@@ -254,6 +310,39 @@ pub extern "C" fn kmain(_magic: u32, mb_info: u32) -> ! {
             drivers::vesa::draw_test_pattern();
             serial_write_str("Fase 4 - fb test pattern OK\n");
         }
+        // Fase 3 item 11: disco virtio-blk (opcional — sem `-drive
+        // if=virtio` nao ha dispositivo e /dev/vda nao existe).
+        let blk_rc = drivers::virtio_blk::init();
+        serial_write_str("Fase 3 - virtio-blk: ");
+        if blk_rc == 0 {
+            serial_write_str("OK setores=");
+            serial_write_num(drivers::virtio_blk::capacity_sectors() as usize);
+        } else {
+            serial_write_str("ausente");
+        }
+        serial_write_str("\n");
+
+        // Fase 4 item 15: rede virtio-net (opcional — sem `-device
+        // virtio-net-pci` nao ha dispositivo; o DHCP roda preguicoso
+        // na primeira operacao AF_INET que precisa de IP).
+        let net_rc = drivers::virtio_net::init();
+        serial_write_str("Fase 4 - virtio-net: ");
+        serial_write_str(if net_rc == 0 { "OK" } else { "ausente" });
+        serial_write_str("\n");
+
+        // Fase 4 item 16: som AC97 (opcional — sem `-device AC97`
+        // nao ha dispositivo e /dev/dsp nao existe).
+        let snd_rc = drivers::ac97::init();
+        serial_write_str("Fase 4 - AC97: ");
+        serial_write_str(if snd_rc == 0 { "OK" } else { "ausente" });
+        serial_write_str("\n");
+
+        // Fase 5 item 17: USB xHCI (opcional — sem `-device
+        // qemu-xhci` nao ha controlador e /dev/usbhid nao existe).
+        let usb_rc = drivers::xhci::init();
+        serial_write_str("Fase 5 - xHCI: ");
+        serial_write_str(if usb_rc == 0 { "OK" } else { "ausente" });
+        serial_write_str("\n");
 
         // Processo de teste em Ring 3 (write + EFAULT + yield + syscall Linux + exit).
         let test_p =
@@ -261,34 +350,25 @@ pub extern "C" fn kmain(_magic: u32, mb_info: u32) -> ! {
         if test_p.is_null() {
             panic!("sem PCB p/ user_test");
         }
-        // ── Fase 5: shell ELF do initramfs, como processo user separado ──
-        // O user_test roda primeiro; quando sair, o escalonador chega ao
-        // shell (round-robin: init, child, user_test, shell).
-        let shell_pid = compat::linux::elf::spawn_elf("/bin/shell", &[b"/bin/shell"]);
-        serial_write_str("Fase 5 - shell ELF: ");
-        if shell_pid != 0 {
-            serial_write_str("OK pid=");
-            serial_write_num(shell_pid);
-            serial_write_str("\n");
-        } else {
-            serial_write_str("FALHA (initramfs/ELF)\n");
-        }
+        // ── Fase 6 item 28: o shell NAO sobe mais daqui. O PID 1
+        // (/bin/init, userspace) sobe o shell e o xstart como
+        // servicos quando o escalonador chegar nele. O user_test
+        // roda primeiro; quando sair, o escalonador chega ao init
+        // (round-robin: init, kpoll, user_test).
         process::set_current_pid((*test_p).pid);
-        // Watchpoint de hardware (debug do crash xstart 2026-12-04):
-        // vigia a base da stack de kernel do pid 5 (sessao, 3a fatia
-        // de 8 KB da arena 0x0E000000) — o corruptor zerou a stack
-        // inteira dela e a #DB vai revelar o RIP do escritor.
-        process::arm_watchpoint(0x0E00_4000);
         process::enter_userland(test_p);
     }
 }
 
-/// Thread "init" (PID 1): cede a CPU e faz poll do teclado/mouse.
+/// Thread "kpoll" (PID 2): cede a CPU e faz poll do teclado/mouse.
 /// Os prints de heartbeat ("I1"/"C2" + contador) foram removidos em
 /// 2026-12-03: giravam a cada 100 mil iteracoes e inundavam o serial
 /// (311 mil linhas num teste do BusyBox), escondendo a saida util.
 /// O contador continua como throttle do scheduler/poll (a cada 100k).
-fn init_thread() -> ! {
+/// (Fase 6 item 28: a antiga init_thread (PID 1) foi removida — o PID 1
+/// e o /bin/init userspace agora — e o flush periodico do display, que
+/// era dela, veio p/ ca; a antiga child_thread virou esta kpoll.)
+fn kpoll_thread() -> ! {
     // Throttle por mascara de bits (2026-12-04): o `i % 100_000` era
     // uma divisao de 64 bits por iteracao e, sob TCG (sem KVM), cada
     // divisao custa ~500 ns — os dois threads de kernel queimavam todo
@@ -320,6 +400,7 @@ fn init_thread() -> ! {
             }
             keyboard::keyboard_poll();
             drivers::ps2_mouse::poll_hw();
+            drivers::xhci::poll();
             let now_ms = drivers::pit::now_ms();
             if now_ms.wrapping_sub(last_flush_ms) >= 100
                 && drivers::vesa::is_virtio()
@@ -331,27 +412,39 @@ fn init_thread() -> ! {
     }
 }
 
-/// Thread "child" (PID 2): cede a CPU e faz poll do teclado/mouse.
-/// (Heartbeat "C2" removido pelo mesmo motivo do init_thread.)
-/// Throttle por mascara de bits (ver init_thread): `i % 100_000` era
-/// uma divisao de 64 bits por iteracao, muito lenta sob TCG.
-fn child_thread() -> ! {
-    let mut n: u32 = 0;
-    loop {
-        n = n.wrapping_add(1);
-        if n & 0xFFFF == 0 {
-            unsafe {
-                process::scheduler();
-            }
-            keyboard::keyboard_poll();
-            drivers::ps2_mouse::poll_hw();
-        }
-    }
-}
-
 /// Panic do kernel: melhor esforco no serial, depois idle eterno.
+///
+/// Relatorio util (item 7 do roadmap), nao so a mensagem: quem estava
+/// rodando (pid/nome/RIP do contexto salvo), as ultimas trocas do
+/// scheduler, os ultimos syscalls e o estado do heap. Tudo best-effort
+/// e sem alocacao: o heap pode estar corrompido (o diagnostico dele usa
+/// try_lock — se o lock estiver ocupado, imprime "lock ocupado" e segue;
+/// nunca bloqueia aqui). Sem spam em operacao normal: isto so roda no
+/// panico.
 #[panic_handler]
 fn panic(info: &PanicInfo) -> ! {
+    // Quem estava rodando: sem isso o panico nao diz se foi o X, o
+    // shell ou um filho do popen.
+    serial_write_str("\n[PANIC] pid=");
+    serial_write_num(crate::process::current_pid());
+    unsafe {
+        let pcb = crate::process::current_pcb_pub();
+        if !pcb.is_null() {
+            serial_write_str(" name=");
+            let n = (*pcb).name;
+            let mut i = 0;
+            while i < 64 && n[i] != 0 {
+                crate::serial_write_byte(n[i]);
+                i += 1;
+            }
+            serial_write_str(" rip=0x");
+            crate::serial_write_hex((*pcb).regs.rip);
+            serial_write_str(" rsp=0x");
+            crate::serial_write_hex((*pcb).regs.rsp);
+            serial_write_str(" kstack_top=0x");
+            crate::serial_write_hex((*pcb).kernel_stack_top);
+        }
+    }
     serial_write_str("\n[PANIC] ");
     if let Some(location) = info.location() {
         serial_write_str(location.file());
@@ -370,6 +463,65 @@ fn panic(info: &PanicInfo) -> ! {
     }
     let _ = core::fmt::write(&mut W, format_args!("{}", info.message()));
     serial_write_str("\n");
+    // Tela de panico (Fase 11, riscos R3/R6): no PC real nao ha
+    // serial — a mensagem tem que aparecer na tela. Best-effort, sem
+    // alocacao: "arquivo:linha: mensagem", truncado em 256 bytes.
+    {
+        struct BufW<'a> {
+            buf: &'a mut [u8],
+            len: usize,
+        }
+        impl core::fmt::Write for BufW<'_> {
+            fn write_str(&mut self, s: &str) -> core::fmt::Result {
+                for &b in s.as_bytes() {
+                    if self.len < self.buf.len() {
+                        self.buf[self.len] = b;
+                        self.len += 1;
+                    }
+                }
+                Ok(())
+            }
+        }
+        let mut msgbuf = [0u8; 256];
+        let msglen = {
+            let mut w = BufW {
+                buf: &mut msgbuf,
+                len: 0,
+            };
+            if let Some(location) = info.location() {
+                let _ = core::fmt::write(
+                    &mut w,
+                    format_args!("{}:{}: ", location.file(), location.line()),
+                );
+            }
+            let _ = core::fmt::write(&mut w, format_args!("{}", info.message()));
+            w.len
+        };
+        let msg = core::str::from_utf8(&msgbuf[..msglen]).unwrap_or("panic");
+        crate::drivers::vesa::panic_screen(msg);
+    }
+    // Diagnostico do que estava acontecendo (best-effort, sem lock que
+    // bloqueie): ultimas trocas do scheduler, ultimos syscalls e o
+    // estado do heap. Sem isso, um panico no meio do desktop nao diz
+    // quem chamou o que antes de morrer.
+    crate::process::sched_trace_dump();
+    crate::compat::linux::syscalls::dump_syscall_ring();
+    match crate::memory::GLOBAL_ALLOCATOR.heap_stats_try() {
+        Some((used, free_bytes, free_blocks)) => {
+            serial_write_str("HEAP used=");
+            serial_write_num(used);
+            serial_write_str(" free=");
+            serial_write_num(free_bytes);
+            serial_write_str(" blocks=");
+            serial_write_num(free_blocks);
+            match crate::memory::GLOBAL_ALLOCATOR.heap_check_try() {
+                Some(true) => serial_write_str(" check=OK\n"),
+                Some(false) => serial_write_str(" check=FAIL\n"),
+                None => serial_write_str(" check=?\n"),
+            }
+        }
+        None => serial_write_str("HEAP lock ocupado (panico dentro de alloc/free?)\n"),
+    }
     loop {
         unsafe {
             asm!("cli; hlt", options(nomem, nostack, preserves_flags));

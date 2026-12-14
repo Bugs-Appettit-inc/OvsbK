@@ -36,6 +36,7 @@ pub const SYS_DUP: usize = 27;
 pub const SYS_DUP2: usize = 28;
 pub const SYS_PIPE: usize = 29;
 pub const SYS_LSEEK: usize = 30;
+pub const SYS_KILL: usize = 31;
 
 pub const SYS_EXIT: usize = 1;
 pub const SYS_WRITE: usize = 2;
@@ -53,9 +54,6 @@ pub const SYS_YIELD: usize = 17;
 
 // ioctl em /dev/fb0: publica o scanout no host (TRANSFER + FLUSH).
 pub const FB_FLUSH: usize = 0x4601;
-
-/// Tamanho do mapa identidade do bootstrap (1 GB, paginas de 2 MB).
-pub const IDENTITY_SIZE: usize = 1 << 30;
 
 /// Frame montado por syscall_entry.asm.
 // Ordem crescente a partir de rsp, igual aos pushes do stub.
@@ -89,13 +87,29 @@ fn errno(e: isize) -> usize {
 /// NUNCA toca um ponteiro invalido (nunca Page Fault por culpa do userland).
 /// DESVIO DO REDONDO: o Redondo so checava `buf < 4096`; aqui tambem se
 /// valida o fim do intervalo (`checked_add` + limite de 1 GB).
+/// Fase 1 do roadmap: com espacos de endereco por processo, o intervalo
+/// tambem tem de estar MAPEADO no espaco do processo ATUAL (o CR3
+/// ativo) — antes qualquer VA < 1 GB era valido porque tudo era
+/// identidade. Um ponteiro p/ uma pagina nao mapeada (ex.: NULL-deref
+/// do filho, stack de outro processo) da EFAULT em vez de faultar o
+/// kernel. Antes do physmap_init, cai p/ o comportamento antigo
+/// (identidade — o boot ainda nao tem espacos).
 pub fn user_range_ok(ptr: usize, len: usize) -> bool {
     if ptr < 4096 {
         return false;
     }
+    // Teto = fim do VA de usuario (2 GB, ver addrspace::USER_VA_LIMIT):
+    // a extensao da arena vive em [1 GB, 2 GB) e buffers la dentro sao
+    // validos — o `range_mapped` confere pagina a pagina se o VA esta
+    // mapeado p/ o usuario, entao o teto maior nao abre buraco.
     match ptr.checked_add(len) {
-        Some(end) => end <= IDENTITY_SIZE,
-        None => false,
+        // ensure_user_range (nao range_mapped): buffer em stack/arena
+        // demand-paged ainda nao tocado e memoria valida — faulta a
+        // pagina zerada em vez de devolver EFAULT.
+        Some(end) if end <= crate::addrspace::USER_VA_LIMIT => {
+            crate::addrspace::ensure_user_range(ptr, len)
+        }
+        _ => false,
     }
 }
 
@@ -105,11 +119,19 @@ pub fn user_range_ok(ptr: usize, len: usize) -> bool {
 /// impede ler alem do mapa).
 fn user_cstr_eq(ptr: usize, expected: &[u8]) -> bool {
     const MAX_PATH: usize = 256;
-    if !user_range_ok(ptr, MAX_PATH) {
+    if ptr < 4096 {
         return false;
     }
+    // Mesmo cuidado do user_cstr_copy: valida pagina a pagina (a janela
+    // de 256 inteira pode invadir memoria nao mapeada no fim de uma
+    // regiao e dar falso-negativo).
     let mut i = 0;
     while i < MAX_PATH {
+        if i == 0 || (ptr + i) & !4095 != (ptr + i - 1) & !4095 {
+            if !user_range_ok(ptr + i, 1) {
+                return false;
+            }
+        }
         let b = unsafe { *(ptr as *const u8).add(i) };
         if b == 0 {
             return i == expected.len();
@@ -136,12 +158,23 @@ pub fn user_cstr_copy(ptr: usize, buf: &mut [u8]) -> Option<usize> {
     if ptr < 4096 {
         return None;
     }
-    let max = core::cmp::min(buf.len(), 256);
-    if !user_range_ok(ptr, max) {
-        return None;
-    }
+    let max = core::cmp::min(buf.len(), 1024);
+    // Valida pagina a pagina, a medida que le (NAO o range inteiro de
+    // 256 de uma vez): uma string perto do fim de uma regiao mapeada
+    // (ex.: envp no topo da stack do X, fim do .rodata) tem a janela de
+    // 256 bytes invadindo memoria nao mapeada, e o user_range_ok(ptr,
+    // 256) daria EFAULT espurio (bug 2026-12-06: o envp do X falhava,
+    // o popen/xkbcomp saia 127 e o desktop nao subia). O NUL pode estar
+    // a poucos bytes do fim da regiao — so a pagina do byte lido
+    // precisa estar mapeada.
     let mut i = 0;
     while i < max {
+        // Checa a pagina do byte atual (so quando cruza de pagina).
+        if i == 0 || (ptr + i) & !4095 != (ptr + i - 1) & !4095 {
+            if !user_range_ok(ptr + i, 1) {
+                return None;
+            }
+        }
         let b = unsafe { *(ptr as *const u8).add(i) };
         if b == 0 {
             return Some(i);
@@ -207,18 +240,153 @@ fn set_ret_ctx(frame: *mut Frame, ctx: [usize; 5]) {
     }
 }
 
+/// Write (fd 1) — com O_APPEND (ver do_write_inner).
 pub(crate) fn do_write(fd: usize, buf_addr: usize, count: usize) -> usize {
+    do_write_inner(fd, buf_addr, count, false, true)
+}
+
+/// Write ignorando O_APPEND — p/ pread/pwrite e sendfile, que usam
+/// offset explicito (o Linux ignora O_APPEND no pwrite).
+pub(crate) fn do_write_noappend(fd: usize, buf_addr: usize, count: usize) -> usize {
+    do_write_inner(fd, buf_addr, count, true, true)
+}
+
+/// Write ignorando O_APPEND e sem validar o buffer como ponteiro de
+/// usuario. So p/ uso interno do kernel (ex.: sendfile), cujo buffer
+/// e da stack/heap do kernel e nao passa no user_range_ok. Nunca
+/// chamar com ponteiro vindo do userland sem validar antes.
+pub(crate) fn do_write_noappend_kbuf(fd: usize, buf_addr: usize, count: usize) -> usize {
+    do_write_inner(fd, buf_addr, count, true, false)
+}
+
+pub(crate) fn do_write_inner(
+    fd: usize,
+    buf_addr: usize,
+    count: usize,
+    ignore_append: bool,
+    check_user: bool,
+) -> usize {
+    // fd fechado (close real, ver do_close): EBADF. Sem isso, um
+    // write no fd 1 fechado cairia no `is_std_out` la embaixo
+    // (fd == 1) e iria p/ o serial — o dado sumiria no lugar errado.
+    if let Some(e) = unsafe { process::fd_get(fd) } {
+        if e.kind as usize == process::FD_NONE {
+            return errno(-9);
+        }
+    }
     // Socket e pty (master/slave): escrevem no ring buffer do peer.
     // O pty reutiliza os endpoints de socket (ver pty.rs).
+    // eventfd/timerfd/signalfd/inotify (item 9): so o eventfd aceita
+    // write (soma ao contador); os outros dao EINVAL.
     if let Some(entry) = unsafe { process::fd_get(fd) } {
         let k = entry.kind as usize;
-        if k == process::FD_SOCKET || k == process::FD_PTY_MASTER || k == process::FD_PTY_SLAVE {
-            if !user_range_ok(buf_addr, count) {
+        if k == process::FD_EVENTFD
+            || k == process::FD_TIMERFD
+            || k == process::FD_SIGNALFD
+            || k == process::FD_INOTIFY
+        {
+            if check_user && !user_range_ok(buf_addr, core::cmp::min(count, 8)) {
+                return errno(-14);
+            }
+            return match unsafe {
+                crate::fdobj::write(entry.sock as usize, buf_addr as *const u8, count)
+            } {
+                Ok(n) => n,
+                Err(e) => errno(e as isize),
+            };
+        }
+        // AF_INET (Fase 4 item 15): write = send no socket
+        // conectado (TCP/UDP/RAW). O bloqueio (yield) vive no
+        // tcp_send; em O_NONBLOCK, sem espaco/ACK, volta EAGAIN.
+        if k == process::FD_INET {
+            if check_user && !user_range_ok(buf_addr, count) {
                 return errno(-14);
             }
             let data = unsafe {
                 core::slice::from_raw_parts(buf_addr as *const u8, core::cmp::min(count, 4096))
             };
+            let nonblock = entry.spare & process::FD_NONBLOCK != 0;
+            return match crate::net::sock_send(entry.sock as usize, data, nonblock) {
+                Ok(n) => n,
+                Err(e) => errno(e as isize),
+            };
+        }
+        if k == process::FD_SOCKET || k == process::FD_PTY_MASTER || k == process::FD_PTY_SLAVE {
+            if check_user && !user_range_ok(buf_addr, count) {
+                return errno(-14);
+            }
+            let data = unsafe {
+                core::slice::from_raw_parts(buf_addr as *const u8, core::cmp::min(count, 4096))
+            };
+            // Datagrama AF_UNIX (Fase 8 item 30): UMA mensagem atomica
+            // por send. O loop de stream faria write parcial e
+            // quebraria a fronteira (o syslog chegaria fatiado).
+            if crate::socket::is_dgram(entry.sock as usize) {
+                let nonblock = entry.spare & process::FD_NONBLOCK != 0;
+                loop {
+                    let n = crate::socket::dgram_send(entry.sock as usize, data);
+                    if n >= 0 {
+                        return n as usize;
+                    }
+                    if n == -90 {
+                        return errno(-90); // EMSGSIZE: nunca cabe
+                    }
+                    if n == -107 {
+                        return errno(-107); // ENOTCONN
+                    }
+                    if n == -32 {
+                        return errno(-32); // EPIPE: peer morreu
+                    }
+                    if nonblock {
+                        return errno(-11); // EAGAIN
+                    }
+                    if unsafe { check_blocked() } {
+                        return errno(-4); // EINTR
+                    }
+                    unsafe {
+                        process::scheduler();
+                    }
+                }
+            }
+            // Entrada do pty master (VINTR + ICRNL): o st (emulador
+            // de terminal) escreve aqui o que o usuario digitou. O
+            // pty_filter_input descarta o VINTR (0x03, ISIG ligado)
+            // gerando SIGINT p/ o grupo em primeiro plano — sem isso
+            // o Ctrl-C ficava parado na fila de entrada e nada
+            // destravava (o toolstest nao le o stdin, entao o byte
+            // nunca era consumido; bug do item 32) — e traduz CR ->
+            // NL quando o ICRNL esta ligado (o login travava no
+            // "Password: " sem isso, bug 2026-12-07, item 30).
+            // Devolve os bytes do usuario consumidos (data.len()).
+            if k == process::FD_PTY_MASTER {
+                let mut fb: [u8; 512] = [0; 512];
+                let mut off = 0usize;
+                while off < data.len() {
+                    let chunk = core::cmp::min(512, data.len() - off);
+                    let n = crate::pty::pty_filter_input(
+                        entry.sock as usize,
+                        &data[off..off + chunk],
+                        &mut fb,
+                    );
+                    let mut woff = 0usize;
+                    while woff < n {
+                        let wn =
+                            crate::socket::write_to(entry.sock as usize, &fb[woff..n]);
+                        if wn > 0 {
+                            woff += wn;
+                            continue;
+                        }
+                        if !crate::socket::peer_alive(entry.sock as usize) {
+                            return errno(-32); // EPIPE: peer fechou
+                        }
+                        unsafe {
+                            process::scheduler();
+                        }
+                    }
+                    off += chunk;
+                }
+                return data.len();
+            }
             // ONLCR (saida do pty slave): o ash escreve "\n" e o st
             // (emulador de terminal) interpreta LF so como "desce
             // uma linha" — sem o "\r" o cursor nao volta a coluna 0
@@ -281,6 +449,9 @@ pub(crate) fn do_write(fd: usize, buf_addr: usize, count: usize) -> usize {
                 if !crate::socket::peer_alive(entry.sock as usize) {
                     return errno(-32); // EPIPE: peer fechou
                 }
+                // Item 22 (aberto, nao e o hang do tar): este loop
+                // NAO checa sinais (check_blocked) — um escritor
+                // preso aqui e ininterrompivel por SIGTERM.
                 unsafe {
                     process::scheduler();
                 }
@@ -288,6 +459,9 @@ pub(crate) fn do_write(fd: usize, buf_addr: usize, count: usize) -> usize {
         }
         if entry.kind as usize == process::FD_NULL {
             return count; // /dev/null: descarta
+        }
+        if entry.kind as usize == process::FD_URANDOM {
+            return count; // /dev/urandom: escrita descartada
         }
         // stdio duplicado (dup2): `sock` = fd original (0/1/2).
         // Escreve no serial se for stdout/stderr; stdin -> EBADF.
@@ -305,28 +479,146 @@ pub(crate) fn do_write(fd: usize, buf_addr: usize, count: usize) -> usize {
         if entry.kind as usize == process::FD_DIR {
             return errno(-21); // EISDIR
         }
+        if entry.kind as usize == process::FD_TMPDIR {
+            return errno(-21); // EISDIR (diretorio do tmpfs)
+        }
         if entry.kind as usize == process::FD_TMP {
             // Arquivo gravavel do tmpfs (/tmp/): escreve no offset do fd.
-            if !user_range_ok(buf_addr, count) {
+            // O_APPEND (Fase 8 item 23): com o bit FD_APPEND, o offset
+            // e o tamanho atual do arquivo (o quirk do item 33 era o
+            // write ignorar o O_APPEND e escrever sempre no off do fd).
+            if check_user && !user_range_ok(buf_addr, count) {
                 return errno(-14);
             }
             let idx = entry.sock as usize;
-            let off = entry.off as usize;
-            let n = crate::tmpfs::tmp_write(idx, off, buf_addr as *const u8, core::cmp::min(count, 4096));
+            let off = if !ignore_append && entry.spare & process::FD_APPEND != 0 {
+                crate::tmpfs::tmp_len(idx)
+            } else {
+                entry.off as usize
+            };
+            let wlen = core::cmp::min(count, 4096);
+            let data = unsafe { core::slice::from_raw_parts(buf_addr as *const u8, wlen) };
+            let n = crate::tmpfs::tmp_write(idx, off, data);
+            if n == 0 && wlen > 0 {
+                return errno(-28); // ENOSPC: teto do tmpfs
+            }
             unsafe {
                 let pcb = process::current_pcb_pub();
                 if !pcb.is_null() {
-                    (*pcb).fds[fd].off = (off + n) as u32;
+                    (*(*pcb).fds).entries[fd].off = (off + n) as u32;
                 }
             }
             return n;
+        }
+        if entry.kind as usize == process::FD_EXT2 {
+            // Arquivo do ext2 montado em /home (Fase 3 item 12).
+            // O_APPEND (Fase 8 item 23): ver o ramo FD_TMP acima.
+            let n = core::cmp::min(count, 4096);
+            if check_user && !user_range_ok(buf_addr, n) {
+                return errno(-14);
+            }
+            let ino = entry.sock as u32;
+            let off = if !ignore_append && entry.spare & process::FD_APPEND != 0 {
+                match crate::ext2::stat_ino(ino) {
+                    Ok(inode) => inode.size as usize,
+                    Err(_) => entry.off as usize,
+                }
+            } else {
+                entry.off as usize
+            };
+            match crate::ext2::write(ino, off, buf_addr, n) {
+                Ok(w) => {
+                    unsafe {
+                        let pcb = process::current_pcb_pub();
+                        if !pcb.is_null() {
+                            (*(*pcb).fds).entries[fd].off = (off + w) as u32;
+                        }
+                    }
+                    return w;
+                }
+                Err(e) => return errno(e as isize),
+            }
+        }
+        if entry.kind as usize == process::FD_BLK {
+            // Disco virtio-blk (Fase 3 item 11): escreve no offset do
+            // fd (bytes; tem que ser multiplo de 512).
+            let n = core::cmp::min(count, 4096);
+            if check_user && !user_range_ok(buf_addr, n) {
+                return errno(-14);
+            }
+            let off = entry.off as u64;
+            match crate::block::write_user(off, buf_addr, n) {
+                Ok(w) => {
+                    unsafe {
+                        let pcb = process::current_pcb_pub();
+                        if !pcb.is_null() {
+                            (*(*pcb).fds).entries[fd].off = (off as usize + w) as u32;
+                        }
+                    }
+                    return w;
+                }
+                Err(e) => return errno(e as isize),
+            }
+        }
+        if entry.kind as usize == process::FD_USBBLK {
+            // Pendrive USB (Fase 5 item 17): mesmo contrato do
+            // /dev/vda (multiplos de 512, ENOSPC alem da cap.).
+            let n = core::cmp::min(count, 4096);
+            if check_user && !user_range_ok(buf_addr, n) {
+                return errno(-14);
+            }
+            let off = entry.off as u64;
+            match crate::drivers::xhci::usbblk_write_user(off, buf_addr, n) {
+                Ok(w) => {
+                    unsafe {
+                        let pcb = process::current_pcb_pub();
+                        if !pcb.is_null() {
+                            (*(*pcb).fds).entries[fd].off = (off as usize + w) as u32;
+                        }
+                    }
+                    return w;
+                }
+                Err(e) => return errno(e as isize),
+            }
+        }
+        if entry.kind as usize == process::FD_SND {
+            // Som AC97 (Fase 4 item 16): /dev/dsp, PCM S16 stereo
+            // 48 kHz. O write bloqueia (yield) ate o anel ter espaco
+            // e consome frames inteiros de 4 B (count 1..3 -> EINVAL).
+            let n = core::cmp::min(count, 4096);
+            if check_user && !user_range_ok(buf_addr, n) {
+                return errno(-14);
+            }
+            if n & 3 != 0 && n < 4 {
+                return errno(-22); // EINVAL: menos que um frame
+            }
+            let data = unsafe { core::slice::from_raw_parts(buf_addr as *const u8, n) };
+            let w = crate::drivers::ac97::write_pcm(data);
+            if w == 0 && n > 0 {
+                return errno(-5); // EIO: dispositivo sumiu
+            }
+            return w;
+        }
+        if entry.kind as usize == process::FD_USB {
+            // USB HID (Fase 5 item 17): /dev/usbhid e so leitura
+            // (reports de teclado) — sem escrita.
+            return errno(-22); // EINVAL
         }
     }
     // stdout (fd 1) e stderr (fd 2) vao para o serial: o BusyBox
     // escreve o usage (bare `busybox`) no fd 2, e sem isso ele
     // sai 0 sem imprimir nada. Um fd duplicado de stdout/stderr
     // (FD_STD, sock 1/2) tambem vai p/ o serial (dup2 p/ fd alto).
-    let is_std_out = fd == 1 || fd == 2;
+    // O check e por KIND, nao por numero: com o close real + o
+    // fd_alloc a partir de 0, um arquivo pode estar no fd 1 — e
+    // escrever nele nao pode ir p/ o serial (um FD_FILE cai no
+    // EBADF logo abaixo, como ja acontecia p/ fd >= 3).
+    let is_std_out = match unsafe { process::fd_get(fd) } {
+        Some(e) => {
+            e.kind as usize == process::FD_STD && (e.sock as usize == 1 || e.sock as usize == 2)
+        }
+        None => false,
+    };
     let is_dup_std_out = match unsafe { process::fd_get(fd) } {
         Some(e) => {
             e.kind as usize == process::FD_STD
@@ -341,14 +633,16 @@ pub(crate) fn do_write(fd: usize, buf_addr: usize, count: usize) -> usize {
         return 0;
     }
     let n = if count > 4096 { 4096 } else { count };
-    if !user_range_ok(buf_addr, n) {
+    if check_user && !user_range_ok(buf_addr, n) {
         return errno(-14); // EFAULT: evita Page Fault
     }
     let buf = buf_addr as *const u8;
     let mut i = 0;
     while i < n {
         let b = unsafe { *buf.add(i) };
-        crate::serial_putchar(b);
+        // Saida de userspace: byte cru, SEM entrar no anel de log do
+        // kernel (Fase 8 item 30 — o dmesg so mostra printk).
+        crate::serial_outb_raw(b);
         // TTY: rastreia o cursor e detecta o DSR `ESC[6n` na saída
         // (o ash espera a resposta `ESC[{row};{col}R` na entrada).
         crate::tty::on_output_byte(b);
@@ -367,6 +661,26 @@ pub(crate) fn do_read(fd: usize, buf_addr: usize, count: usize) -> usize {
     if !user_range_ok(buf_addr, max) {
         return errno(-14);
     }
+    do_read_buf(fd, buf_addr, max)
+}
+
+/// Leitura sem validar o buffer como ponteiro de usuario.
+/// So p/ uso interno do kernel (ex.: sendfile), cujo buffer e
+/// da stack/heap do kernel e nao passa no user_range_ok (paginas
+/// do kernel nao tem PTE_USER). Nunca chamar com ponteiro vindo
+/// do userland sem validar antes (usar do_read nesse caso).
+/// `max` ja vem limitado (<= 4096).
+pub(crate) fn do_read_buf(fd: usize, buf_addr: usize, max: usize) -> usize {
+    // fd fechado (close real, ver do_close): EBADF. Sem isso, um
+    // read no fd 0 fechado cairia no caminho do teclado — o
+    // `if fd != 0` la embaixo nao barra o fd 0, e o processo leria
+    // o teclado por um fd que nao existe mais. (O close(0/1/2)
+    // no-op escondia esse caso.)
+    if let Some(e) = unsafe { process::fd_get(fd) } {
+        if e.kind as usize == process::FD_NONE {
+            return errno(-9);
+        }
+    }
     let buf = buf_addr as *mut u8;
     // Arquivos do initramfs: le do offset do fd (sem bloquear).
     if let Some(entry) = unsafe { process::fd_get(fd) } {
@@ -375,14 +689,81 @@ pub(crate) fn do_read(fd: usize, buf_addr: usize, count: usize) -> usize {
                 // Arquivo gravavel do tmpfs (/tmp/): le do offset do fd.
                 let idx = entry.sock as usize;
                 let off = entry.off as usize;
-                let n = crate::tmpfs::tmp_read(idx, off, buf, max);
+                let ubuf = unsafe { core::slice::from_raw_parts_mut(buf, max) };
+                let n = crate::tmpfs::tmp_read(idx, off, ubuf);
                 unsafe {
                     let pcb = process::current_pcb_pub();
                     if !pcb.is_null() {
-                        (*pcb).fds[fd].off = (off + n) as u32;
+                        (*(*pcb).fds).entries[fd].off = (off + n) as u32;
                     }
                 }
                 return n;
+            }
+            k if k == process::FD_EXT2 => {
+                // Arquivo do ext2 montado em /home (Fase 3 item 12).
+                let ino = entry.sock as u32;
+                let off = entry.off as usize;
+                match crate::ext2::read(ino, off, buf as usize, max) {
+                    Ok(n) => {
+                        unsafe {
+                            let pcb = process::current_pcb_pub();
+                            if !pcb.is_null() {
+                                (*(*pcb).fds).entries[fd].off = (off + n) as u32;
+                            }
+                        }
+                        return n;
+                    }
+                    Err(e) => return errno(e as isize),
+                }
+            }
+            k if k == process::FD_BLK => {
+                // Disco virtio-blk (Fase 3 item 11): le do offset do
+                // fd (bytes; tem que ser multiplo de 512).
+                let off = entry.off as u64;
+                match crate::block::read_user(off, buf as usize, max) {
+                    Ok(n) => {
+                        unsafe {
+                            let pcb = process::current_pcb_pub();
+                            if !pcb.is_null() {
+                                (*(*pcb).fds).entries[fd].off = (off as usize + n) as u32;
+                            }
+                        }
+                        return n;
+                    }
+                    Err(e) => return errno(e as isize),
+                }
+            }
+            k if k == process::FD_USBBLK => {
+                // Pendrive USB (Fase 5 item 17): mesmo contrato do
+                // /dev/vda (multiplos de 512, EOF alem da capacidade).
+                let off = entry.off as u64;
+                match crate::drivers::xhci::usbblk_read_user(off, buf as usize, max) {
+                    Ok(n) => {
+                        unsafe {
+                            let pcb = process::current_pcb_pub();
+                            if !pcb.is_null() {
+                                (*(*pcb).fds).entries[fd].off = (off as usize + n) as u32;
+                            }
+                        }
+                        return n;
+                    }
+                    Err(e) => return errno(e as isize),
+                }
+            }
+            k if k == process::FD_SND => {
+                // Som AC97 (Fase 4 item 16): /dev/dsp e so escrita
+                // (playback) — sem captura.
+                return errno(-22); // EINVAL
+            }
+            k if k == process::FD_USB => {
+                // USB HID (Fase 5 item 17): /dev/usbhid — um report
+                // de 8 bytes por read (bloqueia ate ~2 s; sem
+                // report, -EAGAIN).
+                let n = crate::drivers::xhci::read_report(buf, max);
+                if n < 0 {
+                    return errno(n);
+                }
+                return n as usize;
             }
             k if k == process::FD_FILE => {
                 let idx = entry.sock as usize;
@@ -401,7 +782,7 @@ pub(crate) fn do_read(fd: usize, buf_addr: usize, count: usize) -> usize {
                 unsafe {
                     let pcb = process::current_pcb_pub();
                     if !pcb.is_null() {
-                        (*pcb).fds[fd].off = (off + n) as u32;
+                        (*(*pcb).fds).entries[fd].off = (off + n) as u32;
                     }
                 }
                 return n;
@@ -420,7 +801,56 @@ pub(crate) fn do_read(fd: usize, buf_addr: usize, count: usize) -> usize {
                 unsafe {
                     let pcb = process::current_pcb_pub();
                     if !pcb.is_null() {
-                        (*pcb).fds[fd].off = (off + n) as u32;
+                        (*(*pcb).fds).entries[fd].off = (off + n) as u32;
+                    }
+                }
+                return n;
+            }
+            k if k == process::FD_PROC => {
+                // /proc (Fase 6 item 29): conteudo gerado a cada
+                // read (sem slice estatico). O sock e o pid (0 =
+                // arquivo da raiz) e o kind vai no spare.
+                let mut cbuf = [0u8; 2048];
+                let pid = entry.sock as usize;
+                let kind = (entry.spare >> process::FD_ID_SHIFT) & 0xF;
+                let clen = if pid == 0 {
+                    crate::procfs::root_file_content(kind, &mut cbuf)
+                } else {
+                    crate::procfs::pid_file_content(pid, kind, &mut cbuf)
+                };
+                let off = entry.off as usize;
+                if off >= clen {
+                    return 0;
+                }
+                let n = core::cmp::min(max, clen - off);
+                unsafe {
+                    core::ptr::copy_nonoverlapping(cbuf.as_ptr().add(off), buf, n);
+                }
+                unsafe {
+                    let pcb = process::current_pcb_pub();
+                    if !pcb.is_null() {
+                        (*(*pcb).fds).entries[fd].off = (off + n) as u32;
+                    }
+                }
+                return n;
+            }
+            k if k == process::FD_SYSDYN => {
+                // /sys dinamico (Fase 6 item 29): conteudo gerado a
+                // cada read; o id do arquivo vai no sock.
+                let mut cbuf = [0u8; 512];
+                let clen = crate::sysfs::file_content(entry.sock, &mut cbuf);
+                let off = entry.off as usize;
+                if off >= clen {
+                    return 0;
+                }
+                let n = core::cmp::min(max, clen - off);
+                unsafe {
+                    core::ptr::copy_nonoverlapping(cbuf.as_ptr().add(off), buf, n);
+                }
+                unsafe {
+                    let pcb = process::current_pcb_pub();
+                    if !pcb.is_null() {
+                        (*(*pcb).fds).entries[fd].off = (off + n) as u32;
                     }
                 }
                 return n;
@@ -483,6 +913,17 @@ pub(crate) fn do_read(fd: usize, buf_addr: usize, count: usize) -> usize {
                 }
                 return i;
             }
+            k if k == process::FD_INET => {
+                // Socket AF_INET (item 15): bloqueia (yield) ate haver
+                // dado, EOF (FIN) ou morte — EXCETO em O_NONBLOCK
+                // (EAGAIN). Le direto p/ o buffer do usuario.
+                let nonblock = entry.spare & process::FD_NONBLOCK != 0;
+                let ubuf = unsafe { core::slice::from_raw_parts_mut(buf, max) };
+                return match crate::net::sock_recv(entry.sock as usize, ubuf, nonblock) {
+                    Ok(n) => n,
+                    Err(e) => errno(e as isize),
+                };
+            }
             k if k == process::FD_SOCKET
                 || k == process::FD_PTY_MASTER
                 || k == process::FD_PTY_SLAVE =>
@@ -495,6 +936,32 @@ pub(crate) fn do_read(fd: usize, buf_addr: usize, count: usize) -> usize {
                 // recvmsg de um cliente ocioso e nunca aceitava o
                 // proximo (st) — 2026-12-04.
                 let nonblock = entry.spare & process::FD_NONBLOCK != 0;
+                // Datagrama AF_UNIX (Fase 8 item 30): UMA mensagem
+                // por recv (o read_from_raw de stream leria bytes
+                // crus e a fronteira sumiria). O peer de um datagrama
+                // servidor (sem connect) nunca "morre" — o read
+                // bloqueia esperando mensagem.
+                if crate::socket::is_dgram(entry.sock as usize) {
+                    loop {
+                        let n =
+                            crate::socket::dgram_recv_raw(entry.sock as usize, buf, max);
+                        if n >= 0 {
+                            return n as usize;
+                        }
+                        if crate::socket::dgram_peer_gone(entry.sock as usize) {
+                            return 0;
+                        }
+                        if nonblock {
+                            return errno(-11); // EAGAIN
+                        }
+                        if unsafe { check_blocked() } {
+                            return errno(-4); // EINTR
+                        }
+                        unsafe {
+                            process::scheduler();
+                        }
+                    }
+                }
                 loop {
                     // Le direto p/ o buffer do usuario (validado na
                     // entrada do do_read): o `tmp = [0u8; 4096]` antigo
@@ -510,14 +977,56 @@ pub(crate) fn do_read(fd: usize, buf_addr: usize, count: usize) -> usize {
                     if nonblock {
                         return errno(-11); // EAGAIN
                     }
+                    // Sinal pendente (ex.: SIGKILL p/ um processo
+                    // parado no read): aborta com -EINTR — sem isso
+                    // o processo nunca morre ate chegar dado (o
+                    // respawn do shell do item 28 travava aqui).
+                    if unsafe { check_blocked() } {
+                        return errno(-4); // EINTR
+                    }
                     unsafe {
                         process::scheduler();
                     }
                 }
             }
             k if k == process::FD_NULL => return 0,
+            k if k == process::FD_URANDOM => {
+                // /dev/urandom e /dev/random: sempre prontos, nunca EOF.
+                let ubuf = unsafe { core::slice::from_raw_parts_mut(buf, max) };
+                fill_random(ubuf);
+                return max;
+            }
             k if k == process::FD_DIR => return errno(-21), // EISDIR
+            k if k == process::FD_TMPDIR => return errno(-21), // EISDIR
             k if k == process::FD_DRI => return errno(-11), // EAGAIN: sem eventos
+            k if k == process::FD_EVENTFD
+                || k == process::FD_TIMERFD
+                || k == process::FD_SIGNALFD
+                || k == process::FD_INOTIFY =>
+            {
+                // eventfd/timerfd/signalfd/inotify (item 9): bloqueia
+                // (yield) ate haver dado — EXCETO em O_NONBLOCK.
+                let nonblock = entry.spare & process::FD_NONBLOCK != 0;
+                loop {
+                    match unsafe {
+                        crate::fdobj::read(entry.sock as usize, buf, max)
+                    } {
+                        Ok(n) => return n,
+                        Err(e) => {
+                            if e == -11 && !nonblock {
+                                if unsafe { check_blocked() } {
+                                    return errno(-4);
+                                }
+                                unsafe {
+                                    process::scheduler();
+                                }
+                                continue;
+                            }
+                            return errno(e as isize);
+                        }
+                    }
+                }
+            }
             k if k == process::FD_STD => {
                 // stdio duplicado (dup2): sock = fd original.
                 // stdin (0) le do teclado; stdout/stderr -> EBADF.
@@ -586,7 +1095,7 @@ pub(crate) fn do_read(fd: usize, buf_addr: usize, count: usize) -> usize {
             match keyboard::keyboard_pop() {
                 Some(ch) => {
                     if crate::tty::is_echo() {
-                        crate::serial_putchar(ch);
+                        crate::serial_outb_raw(ch);
                     }
                     unsafe {
                         *buf.add(i) = ch;
@@ -598,7 +1107,7 @@ pub(crate) fn do_read(fd: usize, buf_addr: usize, count: usize) -> usize {
                         match keyboard::keyboard_pop() {
                             Some(c2) => {
                                 if crate::tty::is_echo() {
-                                    crate::serial_putchar(c2);
+                                    crate::serial_outb_raw(c2);
                                 }
                                 unsafe {
                                     *buf.add(i) = c2;
@@ -610,8 +1119,17 @@ pub(crate) fn do_read(fd: usize, buf_addr: usize, count: usize) -> usize {
                     }
                     return i;
                 }
-                None => unsafe {
-                    process::scheduler();
+                None => {
+                    // Sinal pendente (ex.: SIGKILL p/ um processo
+                    // parado no read): aborta com -EINTR — sem isso
+                    // o processo nunca morre ate chegar uma tecla (o
+                    // respawn do shell do item 28 travava aqui).
+                    if unsafe { check_blocked() } {
+                        return errno(-4); // EINTR
+                    }
+                    unsafe {
+                        process::scheduler();
+                    }
                 },
             }
         }
@@ -647,8 +1165,16 @@ pub(crate) fn do_read(fd: usize, buf_addr: usize, count: usize) -> usize {
                     }
                 }
             }
-            None => unsafe {
-                process::scheduler();
+            None => {
+                // Sinal pendente: aborta com -EINTR (mesmo motivo do
+                // raw acima — o shell estacionado precisa morrer no
+                // SIGKILL p/ o init respawna-lo).
+                if unsafe { check_blocked() } {
+                    return errno(-4); // EINTR
+                }
+                unsafe {
+                    process::scheduler();
+                }
             }, // sem tecla: cede a CPU e tenta de novo
         }
     }
@@ -688,6 +1214,46 @@ pub(crate) fn do_open(path_addr: usize) -> usize {
             None => return errno(-24),
         }
     }
+    if user_cstr_eq(path_addr, b"/dev/vda") {
+        // Disco virtio-blk (Fase 3 item 11): sem disco, ENODEV.
+        if !crate::block::ready() {
+            return errno(-19);
+        }
+        match unsafe { process::fd_alloc(process::FD_BLK as u8, 0) } {
+            Some(fd) => return fd,
+            None => return errno(-24),
+        }
+    }
+    if user_cstr_eq(path_addr, b"/dev/dsp") {
+        // Som AC97 (Fase 4 item 16): sem dispositivo, ENODEV.
+        if !crate::drivers::ac97::ready() {
+            return errno(-19);
+        }
+        match unsafe { process::fd_alloc(process::FD_SND as u8, 0) } {
+            Some(fd) => return fd,
+            None => return errno(-24),
+        }
+    }
+    if user_cstr_eq(path_addr, b"/dev/usbhid") {
+        // USB HID (Fase 5 item 17): sem xHCI, ENODEV.
+        if !crate::drivers::xhci::ready() {
+            return errno(-19);
+        }
+        match unsafe { process::fd_alloc(process::FD_USB as u8, 0) } {
+            Some(fd) => return fd,
+            None => return errno(-24),
+        }
+    }
+    if user_cstr_eq(path_addr, b"/dev/usbblk") {
+        // Pendrive USB (Fase 5 item 17): sem pendrive, ENODEV.
+        if !crate::drivers::xhci::usbblk_ready() {
+            return errno(-19);
+        }
+        match unsafe { process::fd_alloc(process::FD_USBBLK as u8, 0) } {
+            Some(fd) => return fd,
+            None => return errno(-24),
+        }
+    }
     // Arquivos do initramfs (/bin/shell, /bin/hello, ...).
     if let Some(path) = user_path_str(path_addr) {
         for (i, f) in crate::initramfs::FILES.iter().enumerate() {
@@ -710,8 +1276,17 @@ pub(crate) fn do_mmap(
     fd: usize,
     off: usize,
 ) -> usize {
-    // mmap anonimo (fd = -1): arena anonima.
-    if fd == usize::MAX {
+    // fd anonimo: o Linux decide pelo flag MAP_ANONYMOUS (0x20), nao
+    // pelo fd — e o fd -1 chega em duas larguras: a musl passa
+    // (long)-1 = usize::MAX, a glibc passa (int)-1 zero-extendido =
+    // 0xFFFFFFFF. So checar fd==usize::MAX fazia o mmap anonimo da
+    // glibc cair em EBADF (o posix_spawn dela mapeia a stack do filho
+    // assim: __mmap64(..., MAP_PRIVATE|MAP_ANONYMOUS|MAP_STACK, -1, 0)
+    // -> do_mmap caia no `_ => errno(-9)` -> __spawnix retornava 9
+    // sem nem tentar o clone; musl nao sofria porque sign-estende).
+    // (Miro 2026-12-10, causa raiz do EBADF do posix_spawn.)
+    let anon = fd == usize::MAX || fd == 0xFFFF_FFFF || flags & 0x20 != 0;
+    if anon {
         if len == 0 {
             return errno(-22); // EINVAL (o Linux rejeita len 0)
         }
@@ -727,18 +1302,40 @@ pub(crate) fn do_mmap(
     }
     match unsafe { process::fd_get(fd) } {
         Some(entry) if entry.kind as usize == process::FD_FB0 => {
-            crate::drivers::vesa::mmap(off, len)
+            // Fase 6 item 35: display reivindicado pelo X — so o dono
+            // (o servidor X) mapeia o fb0. Qualquer outro userspace
+            // recebe -EBUSY (o musl traduz p/ MAP_FAILED + errno).
+            if !crate::drivers::vesa::fb_allowed(process::current_pid() as u32) {
+                return errno(-16); // EBUSY
+            }
+            let va = crate::drivers::vesa::mmap(off, len);
+            // Framebuffer virtio (SCANOUT_PIXELS, BSS do kernel, VA <
+            // 0x40000000): liga o mapeamento USER|SHARED no espaco do
+            // processo (ver map_fb_user) — sem isso o X faultaria ao
+            // escrever no fb (a pagina e do kernel, supervisor). O fb
+            // VBE (VA >= 1 GB) ja e visivel via PDP[3] compartilhado.
+            if va != 0 && va < 0x4000_0000 {
+                let space = unsafe { process::current_addrspace() };
+                if !space.is_null() {
+                    crate::addrspace::map_fb_user(space);
+                }
+            }
+            va
         }
         Some(entry) if entry.kind as usize == process::FD_DRI => {
             // Fase 7: o offset veio do VIRTGPU_MAP e codifica
-            // (slot do arquivo, handle GEM); devolve a base do BO.
+            // (slot do arquivo, handle GEM); mapeia o BO no espaco
+            // do chamador (SHARED) e devolve o VA.
             crate::drm::mmap_lookup(off, len)
         }
         Some(entry) if entry.kind as usize == process::FD_MEMPOOL => {
-            // memfd: garante o tamanho e devolve a base (+ offset).
-            match crate::anon::memfd_ensure(entry.sock as usize, len + off) {
-                Some(base) => base + off,
-                None => errno(-12), // ENOMEM (nunca 0; ver acima)
+            // memfd: garante o tamanho, mapeia o pool no espaco do
+            // processo (SHARED) e devolve o VA (+ offset).
+            let va = crate::anon::memfd_map_current(entry.sock as usize, len + off);
+            if va == 0 {
+                errno(-12) // ENOMEM (nunca 0; ver acima)
+            } else {
+                va + off
             }
         }
         Some(entry) if entry.kind as usize == process::FD_FILE => {
@@ -767,7 +1364,7 @@ pub(crate) fn do_mmap(
                 core::cmp::min(len, data.len() - off)
             };
             let base = crate::anon::alloc(len);
-            if base == 0 {
+            if base == 0 || !crate::addrspace::ensure_user_range(base, len) {
                 return errno(-12); // ENOMEM (nunca 0; ver acima)
             }
             unsafe {
@@ -779,17 +1376,60 @@ pub(crate) fn do_mmap(
             let _ = flags;
             base
         }
+        Some(entry) if entry.kind as usize == process::FD_TMP => {
+            // Arquivo do tmpfs: mesma semantica do FD_FILE (copia
+            // p/ a arena, resto zerado). O git faz mmap do .git/config
+            // (e dos packs) — sem este braco caia em EBADF (item 32:
+            // "unable to mmap ... Bad file descriptor").
+            // MAP_SHARED com escrita NAO e write-through: a copia e
+            // privada, como no FD_FILE (documentado).
+            let idx = entry.sock as usize;
+            let base = crate::anon::alloc(len);
+            if base == 0 || !crate::addrspace::ensure_user_range(base, len) {
+                return errno(-12);
+            }
+            let n = unsafe {
+                let dst = core::slice::from_raw_parts_mut(base as *mut u8, len);
+                crate::tmpfs::tmp_read(idx, off, dst)
+            };
+            if n < len {
+                unsafe {
+                    core::ptr::write_bytes((base as *mut u8).add(n), 0, len - n);
+                }
+            }
+            let _ = flags;
+            base
+        }
+        Some(entry) if entry.kind as usize == process::FD_EXT2 => {
+            // Arquivo do ext2 (/home): mesma semantica do FD_FILE.
+            let ino = entry.sock as u32;
+            let base = crate::anon::alloc(len);
+            if base == 0 || !crate::addrspace::ensure_user_range(base, len) {
+                return errno(-12);
+            }
+            let n = match crate::ext2::read(ino, off, base, len) {
+                Ok(n) => n,
+                Err(_) => 0,
+            };
+            if n < len {
+                unsafe {
+                    core::ptr::write_bytes((base as *mut u8).add(n), 0, len - n);
+                }
+            }
+            let _ = flags;
+            base
+        }
         _ => errno(-9),
     }
 }
 
-/// munmap(addr, len): libera um bloco da arena anonima (fb/memfd: no-op).
-pub(crate) fn do_munmap(addr: usize, _len: usize) -> usize {
-    if crate::anon::free(addr) {
-        0
-    } else {
-        0 // fb, memfd e arquivos: sem liberacao (documentado)
-    }
+/// munmap(addr, len): libera a faixa da arena anonima (parcial ou
+/// total — ver arena_free_range). fb/memfd e arquivos: sem liberacao
+/// (documentado). Nunca falha p/ o chamador (compat. com o
+/// comportamento antigo, que tambem sempre retornava 0).
+pub(crate) fn do_munmap(addr: usize, len: usize) -> usize {
+    let _ = crate::anon::free_range(addr, len);
+    0
 }
 
 /// brk(addr): 0 = consulta; senao, ajusta o fim do heap do processo.
@@ -810,7 +1450,7 @@ pub(crate) fn do_munmap(addr: usize, _len: usize) -> usize {
 /// A arena anon tem 48 MB (0x05000000-0x08000000) e 7 processos
 /// concorrentes no desktop reservam 28 MB — cabe com o pixmap do
 /// wallpaper (4 MB) + mmaps de fontes. (Ver anon.rs.)
-const BRK_MAX: usize = 4 * 1024 * 1024;
+const BRK_MAX: usize = crate::addrspace::BRK_MAX;
 
 pub(crate) fn do_brk(addr: usize) -> usize {
     unsafe {
@@ -846,25 +1486,56 @@ pub(crate) fn do_brk(addr: usize) -> usize {
             }
             (*pcb).brk_base = base;
             (*pcb).brk_end = base;
+            let space = process::current_addrspace();
+            if !space.is_null() {
+                (*space).brk_base = base;
+            }
         }
         if addr < (*pcb).brk_base || addr > (*pcb).brk_base + BRK_MAX {
             return errno(-12);
         }
+        // Fase 1 do roadmap: com espacos por processo, as paginas do
+        // heap (apos o .bss, a partir de brk_base) NAO estao mapeadas
+        // — o mapa identidade global as cobria, e o loader so mapeia
+        // as paginas dos segmentos. Mapeia as paginas NOVAS do
+        // crescimento (do brk_end atual ate addr) como anonimas zeradas
+        // (USER) no espaco do processo. So mapeia paginas ainda nao
+        // mapeadas: `from` e a primeira fronteira de pagina em/ apos
+        // old_end (a pagina que contem old_end, se nao alinhado, ja
+        // esta mapeada — remapear por cima perderia o conteudo e
+        // vazaria o frame). Sem isso, o malloc do musl faultava no
+        // primeiro chunk (__malloc_alloc_meta escrevendo o header em
+        // brk_base+0x10, EXC vec=14 err=0x6, e o X/fvwm/st morriam
+        // com 139 antes do desktop subir, 2026-12-06).
+        // Item 4 do roadmap: map_anon_keep, NAO map_anon — a
+        // arena_alloc ja mapeou a reserva INTEIRA do brk (BRK_MAX)
+        // na primeira chamada; o map_anon aqui sobrescrevia as PTEs
+        // das paginas ja mapeadas sem liberar os frames antigos
+        // (map_page nao libera o frame anterior) — cada crescimento
+        // de brk vazava os frames das paginas tocadas, ate 4 MB por
+        // processo, PARA SEMPRE (o destroy do espaco so libera os
+        // frames que estao nas PTEs). O _keep preserva as paginas
+        // ja mapeadas e so aloca as novas.
+        let old_end = (*pcb).brk_end;
+        // Demand paging: a faixa do brk ([brk_base, +BRK_MAX),
+        // registrada no AddrSpace no execve/spawn) nasce zerada no
+        // primeiro toque (#PF) ou no ensure_user_range de um buffer
+        // de syscall. Antes o crescimento mapeava eager aqui e a
+        // reserva inicial mapeava os 4 MB inteiros — frames reais
+        // quase todos zero, duplicados a cada fork.
+        let _ = old_end;
         (*pcb).brk_end = addr;
         addr
     }
 }
 
 pub(crate) fn do_close(fd: usize) -> usize {
-    if fd <= 2 {
-        return 0; // stdin/stdout/stderr sempre abertos
-    }
-    // NOTA: o destroy do endpoint de socket e feito pelo fd_close()
-    // abaixo (ponto unico). Destruir aqui E no fd_close() decrementava
-    // o refcount DUAS vezes por close: o primeiro close() de um pipe
-    // apos o fork ja destruia o endpoint e desvinculava o peer — o
-    // popen() lia EOF imediato e o write do filho retornava 0 (bug
-    // real, 2026-12-04: `pipetest` mostrou read=0 e write=0).
+    // close() REAL (POSIX): fecha ate os fds 0/1/2. Antes era no-op
+    // p/ fd <= 2 ("stdin/stdout/stderr sempre abertos") — e o
+    // `fd_alloc` nunca os reutilizava, entao o ash nao conseguia
+    // fazer close(0)+open("/dev/null") p/ jobs em background (ver
+    // fd_alloc). O fd_close() ja trata a liberacao por kind
+    // (socket/pty/DRM/evdev) p/ qualquer fd.
     if let Some(entry) = unsafe { process::fd_get(fd) } {
         if entry.kind as usize == process::FD_EPOLL {
             crate::epoll::epoll_destroy(fd);
@@ -886,11 +1557,36 @@ pub(crate) fn do_ioctl(fd: usize, cmd: usize, arg: usize) -> usize {
     match unsafe { process::fd_get(fd) } {
         Some(entry) if entry.kind as usize == process::FD_FB0 => {
             if cmd == FB_FLUSH {
+                // Fase 6 item 35: com o display reivindicado, so o
+                // dono pede flush (o resto nem mapeia o fb, entao nao
+                // tem o que publicar; o flush periodico do kernel —
+                // tick_hook/init_thread — nao passa por aqui).
+                if !crate::drivers::vesa::fb_allowed(process::current_pid() as u32) {
+                    return errno(-16); // EBUSY
+                }
                 if crate::drivers::vesa::flush() == 0 {
                     0
                 } else {
                     errno(-5) // EIO
                 }
+            } else if cmd == crate::drivers::vesa::FB_CLAIM_DISPLAY {
+                // Fase 6 item 35 (caminho nativo; o xstart usa o
+                // caminho Linux): arg = pid do dono (X).
+                let r = crate::drivers::vesa::fb_claim(arg as u32, process::current_pid() as u32);
+                if r == 0 {
+                    0
+                } else {
+                    errno(r as isize)
+                }
+            } else if cmd == crate::drivers::vesa::FB_RELEASE_DISPLAY {
+                crate::drivers::vesa::fb_release(process::current_pid() as u32);
+                0
+            } else if cmd == crate::drivers::vesa::FB_OWNER_QUERY {
+                // Correcao gb/gbx (2026-12-08): devolve o pid do dono
+                // do display no retorno (0 = livre). Sem arg; o open
+                // de /dev/fb0 nao e barrado pela reivindicacao, entao
+                // qualquer processo pode perguntar.
+                crate::drivers::vesa::fb_owner() as usize
             } else if cmd == crate::drivers::vesa::FB_INFO {
                 if !user_range_ok(arg, core::mem::size_of::<crate::drivers::vesa::FbInfo>()) {
                     return errno(-14);
@@ -904,13 +1600,15 @@ pub(crate) fn do_ioctl(fd: usize, cmd: usize, arg: usize) -> usize {
                 errno(-38)
             }
         }
-        Some(_) if fd <= 2 => {
-            // stdin/stdout/stderr (fd 0..2) nao tem entrada real na
-            // tabela (FD_FIRST = 3; o fd_get sempre devolve Some p/
-            // fd < 128, entao o braco None abaixo e inalcancavel p/
-            // eles): ioctls de TTY (TCGETS/TCSETS/TIOCGWINSZ/...) vao
-            // p/ o ioctl_tty do compat Linux — o mesmo que o
-            // do_ioctl_linux faz no final. E o que poe o stdin do
+        Some(e) if e.kind as usize == process::FD_NONE => errno(-9), // fd fechado
+        Some(e)
+            if e.kind as usize == process::FD_STD
+                || e.kind as usize == process::FD_PTY_SLAVE =>
+        {
+            // stdio original (FD_STD) ou pty slave (o ash tem o pty
+            // como stdio): ioctls de TTY (TCGETS/TCSETS/TIOCGWINSZ/
+            // ...) vao p/ o ioctl_tty do compat Linux — o mesmo que
+            // o do_ioctl_linux faz no final. E o que poe o stdin do
             // shell em modo raw (o ash faz o mesmo pelo caminho
             // Linux); sem isso o shell nao consegue ecoar o que e
             // digitado ao digitar (bug 2026-12-05: o usuario digitava
@@ -918,7 +1616,113 @@ pub(crate) fn do_ioctl(fd: usize, cmd: usize, arg: usize) -> usize {
             // no framebuffer, e o backspace era engolido pela edicao
             // canonica do kernel). (A primeira versao deste fix
             // colocou o roteamento no braco None — codigo morto.)
+            // O check e por KIND: com o close real + o fd_alloc a
+            // partir de 0, um arquivo pode estar no fd 0/1/2 — e um
+            // ioctl nele e ENOTTY, nao um ioctl de TTY.
             crate::compat::linux::syscalls::ioctl_tty(fd, cmd, arg) as usize
+        }
+        Some(e) if e.kind as usize == process::FD_SND => {
+            // Som AC97 (Fase 4 item 16): ioctls OSS do /dev/dsp.
+            // Formato fixo 48 kHz S16 stereo: os SET* so aceitam o
+            // valor do formato (qualquer outro -> EINVAL) e devolvem
+            // o valor aceito no ponteiro, como o OSS.
+            const SNDCTL_DSP_SYNC: usize = 0x5001;
+            const SNDCTL_DSP_SPEED: usize = 0xC0045002;
+            const SNDCTL_DSP_STEREO: usize = 0xC0045003;
+            const SNDCTL_DSP_GETBLKSIZE: usize = 0x80045004;
+            const SNDCTL_DSP_SETFMT: usize = 0xC0045005;
+            const SNDCTL_DSP_CHANNELS: usize = 0xC0045006;
+            const SNDCTL_DSP_GETOSPACE: usize = 0x8010500C;
+            if cmd == SNDCTL_DSP_SYNC {
+                // Drena: espera tudo tocar e para o canal. Timeout
+                // (TCG lento) -> EIO; o sndtest trata como FAIL.
+                if crate::drivers::ac97::drain() {
+                    0
+                } else {
+                    errno(-5)
+                }
+            } else if cmd == SNDCTL_DSP_GETOSPACE {
+                // audio_buf_info { fragments, fragstotal, fragsize, bytes }
+                if !user_range_ok(arg, 16) {
+                    return errno(-14);
+                }
+                let free = crate::drivers::ac97::free_space();
+                unsafe {
+                    let p = arg as *mut i32;
+                    core::ptr::write(p, (free / 2048) as i32);
+                    core::ptr::write(p.add(1), 32); // fragstotal
+                    core::ptr::write(p.add(2), 2048); // fragsize
+                    core::ptr::write(p.add(3), free as i32); // bytes
+                }
+                0
+            } else if cmd == SNDCTL_DSP_GETBLKSIZE {
+                if !user_range_ok(arg, 4) {
+                    return errno(-14);
+                }
+                unsafe {
+                    core::ptr::write(arg as *mut i32, 2048);
+                }
+                0
+            } else if cmd == SNDCTL_DSP_SETFMT {
+                // AFMT_S16_LE = 0x10: unico formato aceito.
+                if !user_range_ok(arg, 4) {
+                    return errno(-14);
+                }
+                let v = unsafe { core::ptr::read(arg as *const i32) };
+                if v == 0x10 {
+                    unsafe {
+                        core::ptr::write(arg as *mut i32, 0x10);
+                    }
+                    0
+                } else {
+                    errno(-22)
+                }
+            } else if cmd == SNDCTL_DSP_SPEED {
+                if !user_range_ok(arg, 4) {
+                    return errno(-14);
+                }
+                let v = unsafe { core::ptr::read(arg as *const i32) };
+                if v == 48000 {
+                    unsafe {
+                        core::ptr::write(arg as *mut i32, 48000);
+                    }
+                    0
+                } else {
+                    errno(-22)
+                }
+            } else if cmd == SNDCTL_DSP_CHANNELS || cmd == SNDCTL_DSP_STEREO {
+                if !user_range_ok(arg, 4) {
+                    return errno(-14);
+                }
+                let v = unsafe { core::ptr::read(arg as *const i32) };
+                let want = if cmd == SNDCTL_DSP_CHANNELS { 2 } else { 1 };
+                if v == want {
+                    unsafe {
+                        core::ptr::write(arg as *mut i32, want);
+                    }
+                    0
+                } else {
+                    errno(-22)
+                }
+            } else {
+                errno(-25) // ENOTTY
+            }
+        }
+        Some(e) if e.kind as usize == process::FD_USB => {
+            // USB HID (Fase 5 item 17): lista de dispositivos.
+            const USBHID_GET_COUNT: usize = 0x5501;
+            const USBHID_GET_DEVICES: usize = 0x5502;
+            if cmd == USBHID_GET_COUNT {
+                crate::drivers::xhci::device_count()
+            } else if cmd == USBHID_GET_DEVICES {
+                // UsbDevList: count u32 + 8 x 13 u32 = 420 B.
+                if !user_range_ok(arg, 420) {
+                    return errno(-14);
+                }
+                crate::drivers::xhci::fill_dev_list(arg as *mut u8, 420)
+            } else {
+                errno(-25) // ENOTTY
+            }
         }
         Some(_) => errno(-25), // ENOTTY
         None => errno(-9),
@@ -927,6 +1731,20 @@ pub(crate) fn do_ioctl(fd: usize, cmd: usize, arg: usize) -> usize {
 
 pub(crate) fn do_socket() -> usize {
     match crate::socket::create() {
+        Some(ep) => match unsafe { process::fd_alloc(process::FD_SOCKET as u8, ep as u16) } {
+            Some(fd) => fd,
+            None => {
+                crate::socket::destroy(ep);
+                errno(-24)
+            }
+        },
+        None => errno(-24),
+    }
+}
+
+/// socket(AF_UNIX, SOCK_DGRAM): endpoint de datagrama (Fase 8 item 30).
+pub(crate) fn do_socket_dgram() -> usize {
+    match crate::socket::create_dgram() {
         Some(ep) => match unsafe { process::fd_alloc(process::FD_SOCKET as u8, ep as u16) } {
             Some(fd) => fd,
             None => {
@@ -1007,7 +1825,22 @@ pub(crate) fn do_connect(fd: usize, path_addr: usize, len: usize) -> usize {
     }
 }
 
-pub(crate) fn do_socketpair(fds_addr: usize) -> usize {
+/// socketpair(domain, type, protocol, sv): o sv e o 4o argumento.
+/// Bug real (item 32): os dois dispatchers passavam o 1o argumento
+/// (domain=AF_UNIX=1) como ponteiro do sv — user_range_ok(1, 8)
+/// falhava e o tmux morria com "socketpair failed: Bad address".
+pub(crate) fn do_socketpair(domain: usize, typ: usize, _proto: usize, fds_addr: usize) -> usize {
+    if domain != 1 {
+        return errno(-97); // EAFNOSUPPORT: so AF_UNIX
+    }
+    // STREAM, DGRAM e SEQPACKET (base 1, 2 e 5 — o socket do kernel
+    // e stream; DGRAM/SEQPACKET sao tratados como stream, sem
+    // fronteira de mensagem); flags SOCK_NONBLOCK/SOCK_CLOEXEC
+    // ignoradas.
+    let base = typ & 0xFF;
+    if base != 1 && base != 2 && base != 5 {
+        return errno(-22);
+    }
     if !user_range_ok(fds_addr, 8) {
         return errno(-14);
     }
@@ -1049,9 +1882,35 @@ pub(crate) fn do_socketpair(fds_addr: usize) -> usize {
     0
 }
 
+/// Enche `out` com bytes pseudoaleatorios (xorshift64*). Usado pelo
+/// getrandom (318) e pela leitura de /dev/urandom e /dev/random
+/// (item 32: o git precisa de bytes aleatorios p/ os nomes dos
+/// arquivos temporarios). Sem fonte de entropia de hardware no ORRA
+/// — suficiente p/ tempfiles, nao p/ chaves criptograficas.
+static mut RNG_STATE: u64 = 0;
+
+pub(crate) fn fill_random(out: &mut [u8]) {
+    unsafe {
+        if RNG_STATE == 0 {
+            RNG_STATE = 0x9E3779B97F4A7C15;
+        }
+        for b in out.iter_mut() {
+            let mut x = RNG_STATE;
+            x ^= x >> 12;
+            x ^= x << 25;
+            x ^= x >> 27;
+            RNG_STATE = x;
+            *b = (x.wrapping_mul(0x2545F4914F6CDD1D) >> 56) as u8;
+        }
+    }
+}
+
 /// poll(fds, nfds, timeout_ms): fds = pollfd {fd:i32, events:i16, revents:i16}.
 /// Retorna o numero de fds prontos (POLLIN=1). Timeout cooperativo
 /// aproximado: cada iteracao cede a CPU uma vez (ate timeout/10 + 1).
+/// poll(2) p/ ponteiro de USUARIO: valida o array com
+/// `user_range_ok` (EFAULT se fora do espaco do processo) e delega
+/// ao `do_poll_inner`.
 pub(crate) fn do_poll(fds_addr: usize, nfds: usize, timeout_ms: usize) -> usize {
     if nfds == 0 || nfds > 64 {
         return 0;
@@ -1059,8 +1918,29 @@ pub(crate) fn do_poll(fds_addr: usize, nfds: usize, timeout_ms: usize) -> usize 
     if !user_range_ok(fds_addr, nfds * 8) {
         return errno(-14);
     }
+    do_poll_inner(fds_addr, nfds, timeout_ms)
+}
+
+/// Nucleo do poll, SEM validacao do ponteiro: o chamador garante que
+/// o array e valido. O `do_select_linux` passa o `pfds` que ele
+/// mesmo montou NA STACK DO KERNEL — validar esse endereco com
+/// `user_range_ok` (que exige bit USER, item 7) dava EFAULT sempre e
+/// o select do fvwm/X nunca voltava (o desktop nascia com o st vazio
+/// e a barra vazia). O `poll`/`ppoll`/`SYS_POLL` continuam usando o
+/// `do_poll` (ponteiro de usuario, validado).
+pub(crate) fn do_poll_inner(fds_addr: usize, nfds: usize, timeout_ms: usize) -> usize {
+    if nfds == 0 || nfds > 64 {
+        return 0;
+    }
     let max_iter = if timeout_ms == 0 { 1 } else { timeout_ms / 10 + 1 };
     for _ in 0..max_iter {
+        // Drena a rede (item 15): sem isso, um processo parado no
+        // poll() nunca ve dado chegar — o RX so era drenado pelos
+        // loops de espera da propria pilha (DHCP/connect/recv), e o
+        // poll() girava ate o timeout com o quadro parado no anel RX
+        // do virtio-net (o ping falhava assim: o reply chegava e o
+        // poll nao o via). A trava POLLING impede reentrancia.
+        crate::net::net_poll();
         let mut ready = 0;
         for i in 0..nfds {
             let base = fds_addr + i * 8;
@@ -1072,6 +1952,9 @@ pub(crate) fn do_poll(fds_addr: usize, nfds: usize, timeout_ms: usize) -> usize 
                 Some(e) if e.kind as usize == process::FD_SOCKET
                     || e.kind as usize == process::FD_PTY_MASTER
                     || e.kind as usize == process::FD_PTY_SLAVE);
+            // AF_INET (item 15): socket de rede.
+            let is_inet = matches!(unsafe { process::fd_get(fd) },
+                Some(e) if e.kind as usize == process::FD_INET);
             let is_ready = match unsafe { process::fd_get(fd) } {
                 Some(e)
                     if e.kind as usize == process::FD_SOCKET
@@ -1080,6 +1963,12 @@ pub(crate) fn do_poll(fds_addr: usize, nfds: usize, timeout_ms: usize) -> usize 
                 {
                     crate::socket::readable(e.sock as usize)
                         || crate::socket::has_pending(e.sock as usize)
+                }
+                Some(e) if e.kind as usize == process::FD_INET => {
+                    // AF_INET (item 15): dado no buffer, handshake
+                    // completo no ouvinte, FIN ou morte.
+                    crate::net::sock_readable(e.sock as usize)
+                        || crate::net::sock_has_pending(e.sock as usize)
                 }
                 Some(e) if e.kind as usize == process::FD_INPUT_EVENT1 => {
                     crate::mouse::MOUSE.raw_available()
@@ -1091,16 +1980,87 @@ pub(crate) fn do_poll(fds_addr: usize, nfds: usize, timeout_ms: usize) -> usize 
                     crate::input::kbd_available()
                 }
                 _ => {
-                    // fd 0 (stdin): teclado OU resposta injetada
-                    // (DSR `ESC[{row};{col}R`) — sem isso o ash faz
-                    // poll, vê "nada pronto" e nunca chama read().
-                    fd == 0
-                        && (keyboard::keyboard_available()
-                            || crate::tty::injected_available())
+                    // Despacho por KIND (nao por numero): com o close
+                    // real + o fd_alloc a partir de 0, o fd 0 pode ser
+                    // um arquivo — e o teclado nao tem nada a ver com
+                    // ele. Antes era `fd == 0` (o fd 0 era sempre o
+                    // stdin).
+                    // /dev/null: a leitura retorna EOF na hora
+                    // (sempre pronto). Arquivo regular / diretorio /
+                    // tmpfs / /sys / fb0 / tty: sempre pronto. stdio
+                    // (FD_STD sock 0): teclado ou resposta injetada
+                    // (DSR) — sem isso o ash faz poll, ve "nada
+                    // pronto" e nunca chama read().
+                    match unsafe { process::fd_get(fd) } {
+                        Some(e)
+                            if e.kind as usize == process::FD_NULL
+                                || e.kind as usize == process::FD_URANDOM =>
+                        {
+                            true
+                        }
+                        Some(e)
+                            if e.kind as usize == process::FD_STD
+                                && e.sock as usize == 0 =>
+                        {
+                            keyboard::keyboard_available()
+                                || crate::tty::injected_available()
+                        }
+                        Some(e)
+                            if e.kind as usize == process::FD_FILE
+                                || e.kind as usize == process::FD_DIR
+                                || e.kind as usize == process::FD_TMP
+                                || e.kind as usize == process::FD_SYS
+                                || e.kind as usize == process::FD_PROC
+                                || e.kind as usize == process::FD_SYSDYN
+                                || e.kind as usize == process::FD_FB0
+                                || e.kind as usize == process::FD_TTY =>
+                        {
+                            true
+                        }
+                        Some(e)
+                            if e.kind as usize == process::FD_EVENTFD
+                                || e.kind as usize == process::FD_TIMERFD
+                                || e.kind as usize == process::FD_SIGNALFD
+                                || e.kind as usize == process::FD_INOTIFY =>
+                        {
+                            // eventfd/timerfd/signalfd/inotify (item 9).
+                            unsafe {
+                                crate::fdobj::ready(e.sock as usize).0
+                            }
+                        }
+                        _ => false,
+                    }
                 }
             };
             if is_ready && (events_req & 0x1) != 0 {
                 revents |= 1; // POLLIN
+            }
+            // POLLOUT p/ arquivo regular / tmpfs / /proc / /sys /
+            // fb0 / tty / /dev/null / urandom / stdio (item 32, tmux):
+            // o poll so reportava POLLOUT p/ socket/inet/som/usb —
+            // um arquivo nunca ficava "gravavel" e o bufferevent do
+            // libevent (que o cliente tmux usa p/ despejar a saida
+            // do `ls` no stdout) nunca disparava: o `tmux ls`
+            // ficava com "51 bytes left" para sempre. Arquivo
+            // regular nao bloqueia na escrita no ORRA, entao e
+            // sempre gravavel (igual ao POLLIN do ramo acima).
+            if (events_req & 0x4) != 0 {
+                let file_like = matches!(unsafe { process::fd_get(fd) },
+                    Some(e) if e.kind as usize == process::FD_FILE
+                        || e.kind as usize == process::FD_DIR
+                        || e.kind as usize == process::FD_TMP
+                        || e.kind as usize == process::FD_SYS
+                        || e.kind as usize == process::FD_PROC
+                        || e.kind as usize == process::FD_SYSDYN
+                        || e.kind as usize == process::FD_FB0
+                        || e.kind as usize == process::FD_TTY
+                        || e.kind as usize == process::FD_NULL
+                        || e.kind as usize == process::FD_URANDOM
+                        || e.kind as usize == process::FD_STD
+                        || e.kind as usize == process::FD_EXT2);
+                if file_like {
+                    revents |= 0x4; // POLLOUT
+                }
             }
             if is_socket {
                 let sock = match unsafe { process::fd_get(fd) } {
@@ -1123,6 +2083,35 @@ pub(crate) fn do_poll(fds_addr: usize, nfds: usize, timeout_ms: usize) -> usize 
                     revents |= 0x8 | 0x10; // POLLERR|POLLHUP
                 }
             }
+            if is_inet {
+                // AF_INET (item 15): POLLOUT = TCP estabelecido (ou
+                // UDP/RAW, sempre); POLLERR|POLLHUP = RST/timeout.
+                let sock = match unsafe { process::fd_get(fd) } {
+                    Some(e) => e.sock as usize,
+                    None => usize::MAX,
+                };
+                if (events_req & 0x4) != 0 && crate::net::sock_writable(sock) {
+                    revents |= 0x4; // POLLOUT
+                }
+                if crate::net::sock_dead(sock) {
+                    revents |= 0x8 | 0x10; // POLLERR|POLLHUP
+                }
+            }
+            // Som AC97 (item 16): /dev/dsp so escreve — POLLOUT
+            // quando o anel tem espaco livre; nunca POLLIN.
+            let is_snd = matches!(unsafe { process::fd_get(fd) },
+                Some(e) if e.kind as usize == process::FD_SND);
+            if is_snd && (events_req & 0x4) != 0 && crate::drivers::ac97::free_space() > 0 {
+                revents |= 0x4; // POLLOUT
+            }
+            // USB HID (item 17): /dev/usbhid — POLLIN quando ha
+            // report enfileirado (o has_report faz um poll do
+            // event ring antes); nunca POLLOUT.
+            let is_usb = matches!(unsafe { process::fd_get(fd) },
+                Some(e) if e.kind as usize == process::FD_USB);
+            if is_usb && (events_req & 0x1) != 0 && crate::drivers::xhci::has_report() {
+                revents |= 0x1; // POLLIN
+            }
             if revents != 0 {
                 ready += 1;
             }
@@ -1140,6 +2129,11 @@ pub(crate) fn do_poll(fds_addr: usize, nfds: usize, timeout_ms: usize) -> usize 
         }
         if timeout_ms == 0 {
             return 0;
+        }
+        // Sinal com handler pendente: aborta com -EINTR (o hook de
+        // retorno da syscall entrega o sinal). Fatal: morre aqui.
+        if unsafe { check_blocked() } {
+            return errno(-4);
         }
         unsafe {
             process::scheduler();
@@ -1167,38 +2161,109 @@ pub(crate) fn do_ftruncate(fd: usize, len: usize) -> usize {
                 errno(-12)
             }
         }
+        Some(e) if e.kind as usize == process::FD_EXT2 => {
+            match crate::ext2::truncate(e.sock as u32, len) {
+                Ok(()) => 0,
+                Err(e) => errno(e as isize),
+            }
+        }
+        Some(e) if e.kind as usize == process::FD_TMP => {
+            // tmpfs (item 13): truncate/ftruncate de verdade
+            // (encolhe ou estende com zeros).
+            if crate::tmpfs::tmp_set_len(e.sock as usize, len) {
+                0
+            } else if len > crate::tmpfs::TMP_MAX_FILE {
+                errno(-27) // EFBIG: acima do teto por arquivo
+            } else {
+                errno(-28) // ENOSPC: teto total do tmpfs
+            }
+        }
         _ => errno(-9),
     }
 }
 
 /// waitpid(pid, status_ptr, options): pid=-1 = qualquer filho.
 /// Retorna o pid do filho ou -ECHILD (-10) sem filhos / 0 com WNOHANG.
+/// O pid pedido e respeitado (o reap e filtrado): o waitpid(fvwm)
+/// do xsession retornava o pid do xfocus — o reap_child sem filtro
+/// devolvia o PRIMEIRO zombie e o do_waitpid o retornava mesmo nao
+/// sendo o pedido (o comentario admitia: "nao implementado"). Com
+/// isso o xsession encerrava a sessao achando que o fvwm tinha
+/// morrido (bug 2026-12-08, item 23, RERUN2e). O reap_child_match
+/// (filtrado) ja existia p/ o waitid; o waitpid agora usa ele.
+/// pid==0 vira "qualquer filho" (o POSIX pede o grupo do chamador;
+/// o ORRA nao filtra por pgid no waitpid — o comportamento antigo
+/// ja devolvia o primeiro zombie p/ pid==0). Pid de grupo negativo
+/// (pid < -1, i.e. waitpid(-pgid)) nao e suportado: vira ECHILD se
+/// nao for filho direto.
 pub(crate) fn do_waitpid(pid: usize, status_addr: usize, options: usize) -> usize {
     let cur = process::current_pid();
     loop {
-        let found = unsafe { process::reap_child(cur) };
-        if let Some((cpid, code)) = found {
-            if pid != usize::MAX && pid != cpid {
-                // Nao era o filho pedido: devolve-o a lista (nao
-                // implementado — o ORRA so reapa o primeiro zombie).
-                let _ = code;
-                return cpid;
-            }
+        // Reap filtrado: so o pid pedido (ou qualquer um, se -1/0).
+        let wanted = if pid == usize::MAX || pid == 0 {
+            usize::MAX
+        } else {
+            pid
+        };
+        let found = unsafe { process::reap_child_match(cur, wanted, false) };
+        if let Some((cpid, code, sig)) = found {
+            // Status no formato do waitpid: sinal que matou (low
+            // byte) ou exit_code<<8 (saida normal) — igual ao
+            // reap_child simples.
+            let status = if sig != 0 { sig } else { code << 8 };
             if status_addr != 0 {
                 if !user_range_ok(status_addr, 4) {
                     return errno(-14);
                 }
                 unsafe {
-                    *(status_addr as *mut i32) = (code as i32) << 8;
+                    *(status_addr as *mut i32) = status as i32;
                 }
             }
             return cpid;
         }
         if options & 1 != 0 {
+            // WNOHANG: so devolve 0 ("nenhum filho saiu AINDA") se
+            // HA filhos vivos p/ esperar. Sem filhos, o Linux
+            // devolve -ECHILD mesmo com WNOHANG — o ORRA devolvia
+            // 0 antes do teste de filhos, e o laco WNOHANG do
+            // busybox (check_errors_in_children, do tar/dpkg-deb)
+            // girava para sempre: o wait retornava 0, o status
+            // ficava 0 (do reap anterior) e o `if (status == 0)
+            // continue` nunca saia (hang do tar -tzf/dpkg-deb -x,
+            // item 22 — SPIN pid=58 num=61). Ordem certa: ECHILD
+            // primeiro, WNOHANG so com filho vivo.
+            if !unsafe { process::has_child(cur) } {
+                return errno(-10); // ECHILD
+            }
+            if wanted != usize::MAX {
+                let is_child = unsafe {
+                    let p = process::find_pid(pid);
+                    !p.is_null() && (*p).ppid == cur
+                };
+                if !is_child {
+                    return errno(-10);
+                }
+            }
             return 0; // WNOHANG
         }
         if !unsafe { process::has_child(cur) } {
             return errno(-10); // ECHILD
+        }
+        // Pid especifico que nao e filho (nem vivo nem zombie):
+        // ECHILD em vez de esperar para sempre — o POSIX exige.
+        if wanted != usize::MAX {
+            let is_child = unsafe {
+                let p = process::find_pid(pid);
+                !p.is_null() && (*p).ppid == cur
+            };
+            if !is_child {
+                return errno(-10);
+            }
+        }
+        // Sinal com handler pendente: aborta com -EINTR (o hook de
+        // retorno da syscall entrega o sinal). Fatal: morre aqui.
+        if unsafe { check_blocked() } {
+            return errno(-4);
         }
         unsafe {
             process::scheduler();
@@ -1210,7 +2275,7 @@ pub(crate) fn do_waitpid(pid: usize, status_addr: usize, options: usize) -> usiz
 pub(crate) fn do_fork(frame: *mut Frame) -> usize {
     let ctx = ret_ctx(frame);
     let f = unsafe { &*frame };
-    match unsafe { process::fork_current(f, &ctx, None) } {
+    match unsafe { process::fork_current(f, &ctx, None, false, false) } {
         0 => errno(-12), // ENOMEM
         pid => pid,
     }
@@ -1221,11 +2286,87 @@ pub(crate) fn do_fork(frame: *mut Frame) -> usize {
 pub(crate) fn copy_user_vec(
     ptr: usize,
     slot: usize,
-) -> Option<([&'static [u8]; 16], usize)> {
+) -> Option<([&'static [u8]; 64], usize)> {
     if ptr == 0 {
-        return Some(([&[]; 16], 0));
+        return Some(([&[]; 64], 0));
     }
     crate::compat::linux::elf::copy_user_argv(ptr, slot)
+}
+
+/// Trava dos buffers estaticos de argv/envp do execve (ver
+/// `elf::copy_user_argv`: BUFS_A/BUFS_B sao estaticos e compartilhados
+/// por TODOS os execves).
+///
+/// Corrida real (2026-12-10, rodadas 24-25 do launch WebKitGTK/Surf):
+/// o `execve_load` bloqueia em I/O de disco (virtio-blk/ext2 chamam
+/// `scheduler()`) DEPOIS de copiar argv/envp p/ os buffers estaticos
+/// e ANTES de consumi-los no `build_stack` — um execve concorrente
+/// (o Surf spawnando o WebProcess de 170 MB enquanto o script do
+/// probe executa os testes em paralelo) sobrescrevia os buffers e o
+/// loader lia caminhos/argv misturados ("`/home/surfit2gtk-4.1/
+/// WebKitWebProcess`", "`/bin/shllo-probe.log`", "`/home/glibcclon`").
+/// Na rodada 24 a corrida explodiu: os 9 testes falharam com
+/// "not found" e o Surf nem subiu. O WebProcess morrendo com
+/// "cannot open display: " (vazio) e o mesmo defeito no envp: o
+/// DISPLAY=:0 existe no env do pai (provado pelo `envtest`, rodada
+/// 25) e se perde/corrompe na copia concorrente.
+///
+/// A trava serializa os tres pontos de entrada do execve (nativo,
+/// Linux e execveat). Quem espera CEDE a CPU (`scheduler()`) em vez
+/// de girar — girar travaria o unico nucleo, porque a preempcao nao
+/// acontece no meio de uma syscall e o dono da trava precisa da CPU
+/// p/ completar o I/O. O caminho (path) nao precisa da trava: cada
+/// execve o copia p/ um buffer local logo no inicio (ver
+/// `user_path_owned`), antes de qualquer I/O.
+static EXECVE_ARG_LOCK_OWNER: core::sync::atomic::AtomicUsize =
+    core::sync::atomic::AtomicUsize::new(0);
+
+pub(crate) fn execve_arg_lock() {
+    // Dono = pid (0 = livre). Se o processo morrer segurando a trava
+    // (sinal no meio do execve), o do_exit a solta (ver
+    // `execve_arg_release_on_exit`).
+    let pid = crate::process::current_pid();
+    while EXECVE_ARG_LOCK_OWNER
+        .compare_exchange(
+            0,
+            pid,
+            core::sync::atomic::Ordering::Acquire,
+            core::sync::atomic::Ordering::Relaxed,
+        )
+        .is_err()
+    {
+        // Cede a CPU (nao gira): o dono pode estar bloqueado em I/O.
+        unsafe { crate::process::scheduler(); }
+    }
+}
+
+pub(crate) fn execve_arg_unlock() {
+    EXECVE_ARG_LOCK_OWNER.store(0, core::sync::atomic::Ordering::Release);
+}
+
+/// Chamado pelo `do_exit`: se o processo que esta morrendo e o dono
+/// da trava do execve, solta-a — senao todos os execves futuros
+/// travariam para sempre. Seguro: pids nao sao reutilizados de
+/// imediato, entao `owner == pid` so acontece se o morto e o dono.
+pub(crate) fn execve_arg_release_on_exit(pid: usize) {
+    if EXECVE_ARG_LOCK_OWNER.load(core::sync::atomic::Ordering::Relaxed) == pid
+        && pid != 0
+    {
+        EXECVE_ARG_LOCK_OWNER.store(0, core::sync::atomic::Ordering::Release);
+    }
+}
+
+/// Copia um caminho do usuario p/ um buffer local. `user_path_str`
+/// usa UM buffer estatico — sem a copia, um execve/open concorrente
+/// sobrescreve o caminho no meio do resolve/load (a mesma corrida
+/// dos buffers de argv/envp, so que p/ o path).
+pub(crate) fn user_path_owned(ptr: usize) -> Option<([u8; 256], usize)> {
+    let p = user_path_str(ptr)?;
+    let b = p.as_bytes();
+    let n = core::cmp::min(b.len(), 255);
+    let mut a = [0u8; 256];
+    a[..n].copy_from_slice(&b[..n]);
+    Some((a, n))
 }
 
 /// Carrega um ELF do initramfs, monta a pilha nova (argv/envp) e
@@ -1234,13 +2375,133 @@ pub(crate) fn copy_user_vec(
 /// Compartilhado pelo execve nativo (do_execve, que reescreve o frame
 /// de interrupcao) e pelo execve Linux (syscalls.rs, que registra o
 /// alvo para o stub `syscall` fazer sysret para ele).
+/// Fase 1 do roadmap: o execve cria um espaco de endereco NOVO para o
+/// processo e carrega o ELF LA (sob o CR3 novo). O espaco antigo e
+/// destruido (ou tem a ref solta, se compartilhado com threads — as
+/// outras threads do grupo ficam com ele ate sairem). Se o load falhar,
+/// volta p/ o espaco antigo e o processo continua na imagem antiga
+/// (o POSIX exige: execve falhado nao mata o processo).
 pub(crate) fn execve_load(
     path: &str,
     argv: &[&[u8]],
     envp: &[&[u8]],
 ) -> Option<(usize, usize)> {
-    let loaded = crate::compat::linux::elf::load(path)?;
-    let (base, top) = unsafe { process::alloc_user_stack() };
+    let pcb = unsafe { process::current_pcb_pub() };
+    if pcb.is_null() {
+        return None;
+    }
+    // Backstop do check de execucao (Fase 8 item 23): o arquivo tem
+    // que ser regular e executavel p/ o usuario (bit X p/
+    // dono/grupo/outro; root passa sempre). O pre-check em
+    // do_execve_linux/do_execveat_linux devolve EACCES; aqui a
+    // falha vira None (ENOENT p/ quem chama) — a defesa e p/ o
+    // execve nativo, que nao passa pelo pre-check.
+    let (fmode, fuid, fgid) = crate::compat::linux::syscalls::file_owner_ids(path);
+    if fmode & 0o170000 == 0o040000
+        || !crate::process::perm_ok(fmode, fuid, fgid, 0o1)
+    {
+        return None;
+    }
+    // Suporte a `#!` (Fase 8 item 23, fix do item 36): se o arquivo
+    // for um script, o programa carregado e o interpretador e o argv
+    // e reescrito como [interp, opt-arg?, script, argv[1..]]. A
+    // resolucao acontece ANTES de criar o espaco novo (so le
+    // arquivos; nao toca no PCB nem no addrspace atual). O argv
+    // reescrito ganha no max 2 entradas (interp + opt-arg) sobre
+    // as 64 dos callers — o buffer fixo de 66 cobre.
+    let (load_path_owned, argv_owned) =
+        match crate::compat::linux::elf::resolve_shebang(path, argv) {
+            Some(t) => t,
+            None => return None,
+        };
+    let path = match core::str::from_utf8(&load_path_owned) {
+        Ok(s) => s,
+        Err(_) => return None,
+    };
+    let mut argv_refs: [&[u8]; 66] = [&[]; 66];
+    if argv_owned.len() > 66 {
+        return None;
+    }
+    for i in 0..argv_owned.len() {
+        argv_refs[i] = &argv_owned[i];
+    }
+    let argv: &[&[u8]] = &argv_refs[..argv_owned.len()];
+    let old_space = unsafe { (*pcb).addrspace };
+    let new_space = crate::addrspace::addrspace_new();
+    if new_space.is_null() {
+        return None;
+    }
+    // Restaura o CR3 antigo e destroi o espaco novo (falha de load).
+    // O espaco antigo nunca e nulo num processo de usuario — o
+    // fallback p/ o CR3 do bootstrap existe so p/ nao destruir um
+    // espaco que ainda e o CR3 ativo.
+    // Devolve o `addrspace` do PCB junto (ver o comentario no
+    // `activate(new_space)` abaixo): sem isso, apos uma falha o PCB
+    // apontaria p/ o espaco novo destruido e o proximo switch-in
+    // carregaria um CR3 liberado. O `pcb` vem por parametro (nao
+    // capturado) p/ nao conflitar com a atribuicao abaixo.
+    let restore_old = |pcb: *mut crate::process::PCB,
+                       old: *mut crate::addrspace::AddrSpace,
+                       new: *mut crate::addrspace::AddrSpace| {
+        unsafe {
+            (*pcb).addrspace = old;
+            if old.is_null() {
+                let bc = crate::addrspace::bootstrap_cr3();
+                if bc != 0 {
+                    crate::addrspace::load_cr3(bc);
+                }
+            } else {
+                crate::addrspace::activate(old);
+            }
+            crate::addrspace::addrspace_destroy(new);
+        }
+    };
+    // Troca p/ o espaco novo ANTES de carregar: os segmentos e a stack
+    // sao escritos nos VAs do espaco novo (o load() e o build_stack()
+    // escrevem em VAs de usuario — sob o CR3 antigo escreveriam na
+    // imagem antiga).
+    // BUG REAL 2026-12-08 (toybox no Gentoo): o `addrspace` do PCB
+    // so era trocado p/ o novo NO FIM do execve_load. Se o scheduler
+    // rodasse no meio do load — a leitura do arquivo no ext2 cede a
+    // CPU (Ext2Guard com yield cooperativo / vq_wait) e o IRQ0
+    // preempta —, o switch-in carregava o CR3 do `addrspace` do PCB
+    // (ainda o ANTIGO, ver o scheduler) e a copia dos segmentos em
+    // 0x400000 faultava em Ring 0 (EXC vec=14 err=0x2 cr2=0x400000,
+    // no memcpy) e o kernel entrava em panic. Por isso o PCB ja
+    // aponta p/ o espaco novo AQUI: qualquer switch-in no meio do
+    // load restaura o CR3 novo e a copia funciona. O `restore_old`
+    // devolve o antigo se o load falhar.
+    unsafe {
+        crate::addrspace::activate(new_space);
+        (*pcb).addrspace = new_space;
+    }
+    let loaded = crate::compat::linux::elf::load(path, new_space);
+    let loaded = match loaded {
+        Some(l) => l,
+        None => {
+            // Diagnostico item 21: onde o load do collect2 falha.
+            // Frames livres juntos: um binario grande falha no
+            // map_anon_keep por falta de RAM (e nao por bug do
+            // loader) — o numero aqui decide entre as duas causas.
+            crate::serial_write_str("[EXEC] load fail path=");
+            crate::serial_write_str(path);
+            crate::serial_write_str(" free_frames=");
+            crate::serial_write_num(crate::addrspace::frame_free_count());
+            crate::serial_write_str("\n");
+            // Falha: volta p/ o espaco antigo e destroi o novo.
+            restore_old(pcb, old_space, new_space);
+            return None;
+        }
+    };
+    let (base, top) = crate::addrspace::map_user_stack(new_space);
+    if base == 0 {
+        crate::serial_write_str("[EXEC] stack fail (sem frames p/ topo da stack)\n");
+        if loaded.dyn_base != 0 {
+            crate::compat::linux::elf::dyn_slot_release(loaded.dyn_base);
+        }
+        restore_old(pcb, old_space, new_space);
+        return None;
+    }
     let rsp = crate::compat::linux::elf::build_stack(
         top,
         argv,
@@ -1249,23 +2510,53 @@ pub(crate) fn execve_load(
         loaded.at_entry,
         loaded.phdr,
         loaded.phnum,
+        loaded.at_base,
     );
+    // Diagnostico item 22 (T7, GPF no exit do busybox glibc): rsp
+    // inicial e os 4 primeiros qwords do frame (argc, argv[0],
+    // argv[1]/NULL, envp[0]) — p/ comparar com o rip da falta
+    // (0x47ffdb8) e ver se o frame esta onde deveria.
+    crate::serial_write_str("[EXEC] rsp=0x");
+    crate::serial_write_hex(rsp);
+    crate::serial_write_str(" frame:");
+    unsafe {
+        for i in 0..4 {
+            crate::serial_write_str(" 0x");
+            crate::serial_write_hex(*(rsp as *const usize).add(i));
+        }
+    }
+    crate::serial_write_str("\n");
     if rsp == 0 {
+        crate::serial_write_str("[EXEC] build_stack fail argc=");
+        crate::serial_write_hex(argv.len());
+        crate::serial_write_str(" envc=");
+        crate::serial_write_hex(envp.len());
+        crate::serial_write_str("\n");
+        if loaded.dyn_base != 0 {
+            crate::compat::linux::elf::dyn_slot_release(loaded.dyn_base);
+        }
+        restore_old(pcb, old_space, new_space);
         return None;
     }
     unsafe {
-        let pcb = process::current_pcb_pub();
-        if pcb.is_null() {
-            return None;
+        // Sucesso: destroi o espaco antigo (ja nao e o CR3 atual). Se
+        // ele for compartilhado com threads (refcount > 1), so solta a
+        // referencia — as outras threads ficam com ele.
+        if !old_space.is_null() {
+            if (*old_space).refcount > 1 {
+                crate::addrspace::addrspace_release(old_space);
+            } else {
+                crate::addrspace::addrspace_destroy(old_space);
+            }
         }
+        (*pcb).addrspace = new_space;
         (*pcb).entry = loaded.entry as usize;
         (*pcb).user_stack_base = base;
-        (*pcb).user_stack_size = process::USER_STACK_ARENA_SIZE;
-        // Nova stack no exec: o mapeamento fork (stack do pai -> stack
-        // do filho) nao vale mais p/ proximos execve.
-        (*pcb).fork_parent_stack_base = 0;
+        (*pcb).user_stack_size = crate::addrspace::USER_STACK_SIZE;
         (*pcb).brk_base = (loaded.brk_base + 4095) & !4095;
         (*pcb).brk_end = (*pcb).brk_base;
+        // Demand paging do brk: registra a faixa no espaco novo.
+        (*new_space).brk_base = (*pcb).brk_base;
         // Slot ET_DYN: a imagem nova ja pegou o slot dela no load();
         // libera a ref do slot antigo (que o fork pode ter compartilhado
         // com o pai — o pai mantem a dele). So depois do load OK: se o
@@ -1275,9 +2566,93 @@ pub(crate) fn execve_load(
             crate::compat::linux::elf::dyn_slot_release(old_dyn);
         }
         (*pcb).dyn_base = loaded.dyn_base;
+        // FPU/SSE: imagem nova comeca com o estado padrao (fninit +
+        // MXCSR 0x1F80 no proximo fpu_restore — como o Linux, que
+        // reseta o estado de FP no execve). Sem isto, um programa que
+        // mexeu no MXCSR/FCW contaminaria a imagem seguinte.
+        (*pcb).fpu_ok = false;
+        // /proc (Fase 6 item 29): cmdline novo + segmentos do maps
+        // novo (o execve troca a imagem — o cmdline/maps velho nao
+        // pode ficar). start_ms NAO muda (e da criacao do processo).
+        crate::compat::linux::elf::pcb_set_cmdline(pcb, argv);
+        crate::compat::linux::elf::pcb_set_maps(pcb, &loaded);
         // Nova imagem: sem TLS ate o proximo arch_prctl SET_FS.
         (*pcb).fs_base = 0;
         crate::compat::linux::star::set_fs_base(0);
+        // FD_CLOEXEC (Fase 2 item 9): fds marcados com O_CLOEXEC
+        // fecham no execve (o musl usa isso em pipe2/eventfd2/etc.).
+        // CLONE_FILES: se a tabela e compartilhada com outras threads
+        // (refs > 1), o execve desanexa — a nova imagem ganha uma
+        // copia propria (o execve nao mata as threads irmas aqui, e a
+        // tabela compartilhada ficaria aliada a elas).
+        if !(*pcb).fds.is_null() && (*(*pcb).fds).refs > 1 {
+            let t = process::fdtable_fork_copy((*pcb).fds);
+            if !t.is_null() {
+                process::fdtable_release((*pcb).fds);
+                (*pcb).fds = t;
+            }
+        }
+        for i in 0..process::FD_TABLE_SIZE {
+            if (*(*pcb).fds).entries[i].spare & process::FD_CLOEXEC != 0 {
+                process::fd_close(i);
+            }
+        }
+        // Semântica POSIX do execve (Fase 2 item 9 — antes não resetava
+        // nada disto): handlers instalados voltam p/ SIG_DFL (os
+        // SIG_IGN ficam ignorados), sinais pendentes somem, pdeathsig
+        // e altstack somem, timers/alarm desligam, dumpable volta a 1.
+        // Preservados: máscara de sinais, pgid, nice, rlimits,
+        // no_new_privs.
+        for i in 0..32usize {
+            if (*pcb).sig_handlers[i].handler > 1 {
+                (*pcb).sig_handlers[i].handler = 0;
+                (*pcb).sig_handlers[i].flags = 0;
+                (*pcb).sig_handlers[i].restorer = 0;
+                (*pcb).sig_handlers[i].mask = 0;
+            }
+        }
+        (*pcb).sig_pending = 0;
+        for i in 0..32usize {
+            (*pcb).sig_info[i] = crate::process::SigInfo::empty();
+        }
+        (*pcb).pdeathsig = 0;
+        (*pcb).altstack_base = 0;
+        (*pcb).altstack_size = 0;
+        (*pcb).altstack_flags = 0;
+        (*pcb).suspend_restore = false;
+        (*pcb).suspend_oldmask = 0;
+        for i in 0..3usize {
+            (*pcb).itimers[i] = crate::process::Itimer::empty();
+        }
+        (*pcb).alarm_at = 0;
+        (*pcb).dumpable = 1;
+        // Bits setuid/setgid do arquivo (Fase 8 item 30): o execve
+        // aplica o dono do arquivo como euid/egid — e o que faz o
+        // /bin/sudo (04755, root) sair do uid 1000 e poder virar
+        // root. Sem o bit, euid volta p/ ruid (e suid acompanha o
+        // euid novo). Com no_new_privs, os bits sao ignorados e os
+        // ids efetivos ficam como estao (como o Linux).
+        let (fmode, fuid, fgid) =
+            crate::compat::linux::syscalls::file_owner_ids(path);
+        if !(*pcb).no_new_privs {
+            if fmode & 0o4000 != 0 {
+                (*pcb).euid = fuid;
+            } else {
+                (*pcb).euid = (*pcb).uid;
+            }
+            if fmode & 0o2000 != 0 {
+                (*pcb).egid = fgid;
+            } else {
+                (*pcb).egid = (*pcb).gid;
+            }
+            (*pcb).suid = (*pcb).euid;
+            (*pcb).sgid = (*pcb).egid;
+        }
+        // Capabilities no execve (Fase 8 item 34): root (ruid/euid
+        // 0, ex.: binario setuid-root) ganha o efetivo cheio;
+        // senao, permitido' = herdavel & limitante e efetivo' = 0;
+        // com no_new_privs, permitido' = permitido & limitante.
+        crate::caps::apply_execve(pcb);
         // Nome do processo = caminho (truncado a 63).
         let n = core::cmp::min(path.len(), 63);
         core::ptr::copy_nonoverlapping(
@@ -1293,16 +2668,47 @@ pub(crate) fn execve_load(
 /// execve(path, argv, envp): carrega o ELF do initramfs e REESCREVE
 /// o frame de retorno da syscall para o entry point novo (mesmo pid,
 /// como no POSIX). Retorna 0 (nunca observado em sucesso) ou -errno.
+/// A trava `execve_arg_lock` serializa com os outros execves (os
+/// buffers de argv/envp sao estaticos e compartilhados — ver o
+/// comentario na trava); o caminho vai p/ um buffer local.
 pub(crate) fn do_execve(
     frame: *mut Frame,
     path_addr: usize,
     argv_addr: usize,
     envp_addr: usize,
 ) -> usize {
-    let path = match user_path_str(path_addr) {
-        Some(p) => p,
+    execve_arg_lock();
+    let r = do_execve_inner(frame, path_addr, argv_addr, envp_addr);
+    execve_arg_unlock();
+    r
+}
+
+fn do_execve_inner(
+    frame: *mut Frame,
+    path_addr: usize,
+    argv_addr: usize,
+    envp_addr: usize,
+) -> usize {
+    // Caminho p/ buffer local (nao o estatico do user_path_str).
+    let (path_buf, path_len) = match user_path_owned(path_addr) {
+        Some(t) => t,
         None => return errno(-14),
     };
+    let path = match core::str::from_utf8(&path_buf[..path_len]) {
+        Ok(s) => s,
+        Err(_) => return errno(-14),
+    };
+    // Check de execucao (Fase 8 item 23): sem bit X p/ o usuario,
+    // EACCES — ver o pre-check do execve Linux em syscalls.rs.
+    {
+        let (fmode, fuid, fgid) =
+            crate::compat::linux::syscalls::file_owner_ids(path);
+        if fmode & 0o170000 == 0o040000
+            || !crate::process::perm_ok(fmode, fuid, fgid, 0o1)
+        {
+            return errno(-13);
+        }
+    }
     let (argv, argc) = match copy_user_vec(argv_addr, 0) {
         Some(t) => t,
         None => return errno(-14),
@@ -1311,11 +2717,11 @@ pub(crate) fn do_execve(
         Some(t) => t,
         None => return errno(-14),
     };
-    let mut argv_refs: [&[u8]; 16] = [&[]; 16];
+    let mut argv_refs: [&[u8]; 64] = [&[]; 64];
     for i in 0..argc {
         argv_refs[i] = argv[i];
     }
-    let mut envp_refs: [&[u8]; 16] = [&[]; 16];
+    let mut envp_refs: [&[u8]; 64] = [&[]; 64];
     for i in 0..envc {
         envp_refs[i] = envp[i];
     }
@@ -1326,6 +2732,37 @@ pub(crate) fn do_execve(
     // Reescreve o frame de interrupcao: o iretq do isr_common vai
     // para o entry point novo, em Ring 3, com a pilha nova.
     set_ret_ctx(frame, [entry, 0x1B, 0x202, rsp, 0x23]);
+    // Estado de registradores do execve (ABI do Linux): a imagem
+    // nova comeca com os GPRs zerados. O frame de retorno da
+    // syscall carrega os registradores do processo ANTIGO (o shell
+    // que chamou o execve: %rdx = envp, um endereco da stack dele).
+    // A glibc (_start) passa o %rdx como rtld_fini p/ o
+    // __libc_start_main, que o registra via __cxa_atexit — e no exit
+    // o __run_exit_handlers pula p/ esse endereco de stack e morre
+    // com SIGSEGV (rip no stack, addr=0x4 — visto no bigbin de
+    // 100 MB, que rodava o main e morria so no exit). O musl ignora
+    // o rtld_fini, por isso os binarios do ORRA nunca viram o
+    // buraco. No Linux o %rdx na entrada e 0 p/ estatico (o
+    // endereco do ld.so p/ dinamico — o ORRA nao tem ld.so
+    // separado; 0 aqui). O spawn_elf nao precisa disto (PCB novo,
+    // regs zerados); so o execve reusa o PCB e o frame.
+    unsafe {
+        (*frame).rax = 0;
+        (*frame).rbx = 0;
+        (*frame).rcx = 0;
+        (*frame).rdx = 0;
+        (*frame).rsi = 0;
+        (*frame).rdi = 0;
+        (*frame).rbp = 0;
+        (*frame).r8 = 0;
+        (*frame).r9 = 0;
+        (*frame).r10 = 0;
+        (*frame).r11 = 0;
+        (*frame).r12 = 0;
+        (*frame).r13 = 0;
+        (*frame).r14 = 0;
+        (*frame).r15 = 0;
+    }
     0
 }
 
@@ -1345,10 +2782,15 @@ pub(crate) fn do_dup2(oldfd: usize, newfd: usize) -> usize {
     }
 }
 
-/// pipe(fds): dois fds sobre o transporte AF_UNIX (ring buffer do
-/// socket.rs). Na pratica o par e bidirecional; o uso como pipe
-/// (escrita num fd, leitura no outro) funciona (ver syscalls.rs).
-pub(crate) fn do_pipe(fds_addr: usize) -> usize {
+/// pipe(fds) / pipe2(fds, flags): dois fds sobre o transporte AF_UNIX
+/// (ring buffer do socket.rs). Na pratica o par e bidirecional; o uso
+/// como pipe (escrita num fd, leitura no outro) funciona (ver
+/// syscalls.rs). `flags` (so p/ pipe2): O_NONBLOCK (0x800) e
+/// O_CLOEXEC (0x80000) — antes eram ignorados e o pipe2 voltava com
+/// fds bloqueantes: o libevent (evutil_make_internal_pipe_) usa
+/// pipe2(O_NONBLOCK|O_CLOEXEC) p/ o par de sinais e o event_assign
+/// abortava no assert de O_NONBLOCK (corrida 21 do evtest2, rc=-6).
+pub(crate) fn do_pipe(fds_addr: usize, flags: usize) -> usize {
     if !user_range_ok(fds_addr, 8) {
         return errno(-14);
     }
@@ -1383,6 +2825,18 @@ pub(crate) fn do_pipe(fds_addr: usize) -> usize {
             return errno(-24);
         }
     };
+    if flags & 0x800 != 0 {
+        unsafe {
+            process::fd_set_nonblock(fa, true);
+            process::fd_set_nonblock(fb, true);
+        }
+    }
+    if flags & 0x80000 != 0 {
+        unsafe {
+            process::fd_set_cloexec(fa, true);
+            process::fd_set_cloexec(fb, true);
+        }
+    }
     unsafe {
         *(fds_addr as *mut i32) = fa as i32;
         *(fds_addr as *mut i32).add(1) = fb as i32;
@@ -1409,12 +2863,22 @@ pub(crate) fn do_lseek(fd: usize, offset: usize, whence: usize) -> usize {
         k if k == process::FD_SYS => {
             crate::compat::linux::syscalls::sys_content(entry.sock as u8).len()
         }
+        // /proc e /sys dinamico (Fase 6 item 29): tamanho 0 no /proc
+        // (convencao do Linux) e 4096 no /sys (convencao do sysfs).
+        k if k == process::FD_PROC => 0,
+        k if k == process::FD_SYSDYN => 4096,
         k if k == process::FD_MEMPOOL => {
             match crate::anon::memfd_info(entry.sock as usize) {
                 Some((_, sz)) => sz,
                 None => return errno(-9),
             }
         }
+        k if k == process::FD_BLK => crate::block::capacity_bytes() as usize,
+        k if k == process::FD_USBBLK => crate::drivers::xhci::usbblk_capacity_bytes() as usize,
+        k if k == process::FD_EXT2 => match crate::ext2::stat_ino(entry.sock as u32) {
+            Ok(inode) => inode.size as usize,
+            Err(_) => return errno(-9),
+        },
         _ => return errno(-29), // ESPIPE
     };
     let off = entry.off as isize;
@@ -1424,13 +2888,32 @@ pub(crate) fn do_lseek(fd: usize, offset: usize, whence: usize) -> usize {
         2 => size as isize + offset as isize, // SEEK_END
         _ => return errno(-22),        // EINVAL
     };
-    if new_off < 0 || new_off as usize > size {
+    // tmpfs (item 13): o Linux permite seek alem do EOF — o proximo
+    // write cria um buraco de zeros (o tmp_write ja zera o gap). O
+    // teto e o tamanho maximo de um arquivo tmpfs (TMP_MAX_FILE);
+    // alem dele, EINVAL. O ext2 (item 21) segue o mesmo contrato: o
+    // ld escreve a saida buscando alem do EOF (o arquivo nasce com
+    // tamanho 0 e a 1a secao vai p/ alem dos headers) — com o teto
+    // em `size` o seek dava EINVAL e o ld falhava com "file
+    // truncated". O write alem do EOF ja cria buraco (blocos nao
+    // alocados leem zero). Teto: 4 GiB-1 (u32, o alcance do
+    // inode.size); alem disso o write falha com EFBIG. Bloco
+    // (/dev/vda, pendrive), initramfs e memfd mantem o teto em
+    // `size` (dispositivo nao estende; initramfs e so leitura).
+    let limit = if entry.kind as usize == process::FD_TMP {
+        crate::tmpfs::TMP_MAX_FILE
+    } else if entry.kind as usize == process::FD_EXT2 {
+        0xFFFF_FFFFusize
+    } else {
+        size
+    };
+    if new_off < 0 || new_off as usize > limit {
         return errno(-22);
     }
     unsafe {
         let pcb = process::current_pcb_pub();
         if !pcb.is_null() {
-            (*pcb).fds[fd].off = new_off as u32;
+            (*(*pcb).fds).entries[fd].off = new_off as u32;
         }
     }
     new_off as usize
@@ -1439,11 +2922,16 @@ pub(crate) fn do_lseek(fd: usize, offset: usize, whence: usize) -> usize {
 /// Metadados de um fd para fstat: (tamanho, modo, e_diretorio).
 /// Modo no formato Unix (tipo + permissoes).
 pub(crate) fn fd_stat(fd: usize) -> Option<(usize, u32, bool)> {
-    if fd <= 2 {
-        return Some((0, 0o020666, false)); // stdin/stdout/stderr: char device
-    }
+    // Despacho por KIND (nao por numero): com o close real + o
+    // fd_alloc a partir de 0, um arquivo pode estar no fd 0/1/2.
+    // Antes era `if fd <= 2 { char device }` — um arquivo no fd 0
+    // voltava como char device.
     let entry = unsafe { process::fd_get(fd) }?;
     match entry.kind as usize {
+        k if k == process::FD_STD => Some((0, 0o020666, false)), // stdio: char device
+        k if k == process::FD_PTY_MASTER => Some((0, 0o020666, false)), // pty: char device
+        k if k == process::FD_PTY_SLAVE => Some((0, 0o020666, false)),
+        k if k == process::FD_TTY => Some((0, 0o020600, false)), // /dev/tty0: char device
         k if k == process::FD_FILE => {
             let idx = entry.sock as usize;
             if idx >= crate::initramfs::FILES.len() {
@@ -1458,17 +2946,49 @@ pub(crate) fn fd_stat(fd: usize) -> Option<(usize, u32, bool)> {
             let data = crate::compat::linux::syscalls::sys_content(entry.sock as u8);
             Some((data.len(), 0o100444, false))
         }
+        // /proc e /sys dinamico (Fase 6 item 29): arquivo gerado,
+        // tamanho 0 no /proc e 4096 no /sys (convencao do sysfs).
+        k if k == process::FD_PROC => Some((0, 0o100444, false)),
+        k if k == process::FD_SYSDYN => Some((4096, 0o100444, false)),
         k if k == process::FD_FB0 => Some((0, 0o020600, false)),
+        k if k == process::FD_BLK => Some((
+            crate::block::capacity_bytes() as usize,
+            0o060600,
+            false,
+        )),
+        k if k == process::FD_USBBLK => Some((
+            crate::drivers::xhci::usbblk_capacity_bytes() as usize,
+            0o060600,
+            false,
+        )),
         k if k == process::FD_SOCKET => Some((0, 0o140777, false)),
         k if k == process::FD_MEMPOOL => {
             let (_, sz) = crate::anon::memfd_info(entry.sock as usize)?;
             Some((sz, 0o100644, false))
         }
         k if k == process::FD_NULL => Some((0, 0o020666, false)),
+        k if k == process::FD_URANDOM => Some((0, 0o020666, false)),
         k if k == process::FD_INPUT_EVENT0 => Some((0, 0o020600, false)),
         k if k == process::FD_INPUT_EVENT1 => Some((0, 0o020600, false)),
         k if k == process::FD_INPUT_EVENT2 => Some((0, 0o020600, false)),
         k if k == process::FD_DIR => Some((4096, 0o040755, true)),
+        // tmpfs (item 13): diretorio aninhado; `sock` = indice do no.
+        k if k == process::FD_TMPDIR => Some((
+            4096,
+            crate::tmpfs::tmp_node_mode(entry.sock as usize),
+            true,
+        )),
+        k if k == process::FD_EXT2 => {
+            let inode = match crate::ext2::stat_ino(entry.sock as u32) {
+                Ok(i) => i,
+                Err(_) => return None,
+            };
+            Some((
+                inode.size as usize,
+                inode.mode as u32,
+                inode.mode & 0o170000 == 0o040000,
+            ))
+        }
         _ => None,
     }
 }
@@ -1486,8 +3006,127 @@ pub(crate) fn do_yield() -> usize {
     0
 }
 
+/// kill(pid, sig) — compartilhado pela syscall Linux 62 e pela
+/// nativa 31 (Fase 6 item 28: o shell precisa mandar sinais p/ o PID 1
+/// — poweroff/reboot/halt — e a ABI nativa nao tinha kill).
+/// sig=0 = so testa a existencia. pid>0: o pid; pid=0: o grupo do
+/// chamador; pid=-1: todos menos o chamador E menos o PID 1 (o Linux
+/// exclui o init; aqui o pid 1 e o init de verdade, mata-lo com
+/// SIGKILL seria panic do kernel — ver do_exit); pid<-1: o grupo -pid.
+///
+/// Permissao (Fase 8 item 23): o remetente precisa ter euid 0
+/// (CAP_KILL) ou euid igual ao ruid ou ao suid do alvo — a regra do
+/// kill(2) do Linux. Sem permissao: -EPERM (-1). Vale tambem p/
+/// sig=0 (o Linux retorna EPERM no teste de existencia). Em grupo
+/// (pid 0/-1/<-1) os alvos sem permissao sao pulados em silencio; se
+/// nenhum alvo recebeu mas havia alvos vivos, retorna -EPERM (se nao
+/// havia alvo nenhum, -ESRCH como antes). O init (euid 0) nao e
+/// afetado: o desligamento usa kill(-1) como root.
+pub(crate) fn do_kill(pid: i64, sig: usize) -> usize {
+    if sig > 31 {
+        return errno(-22);
+    }
+    let cur = process::current_pid();
+    let my_euid = process::current_euid();
+    let my_pgid = unsafe {
+        let pcb = process::current_pcb_pub();
+        if pcb.is_null() {
+            cur
+        } else {
+            (*pcb).pgid
+        }
+    };
+    // O remetente pode sinalizar o alvo?
+    let permitted = |target: usize| -> bool {
+        if my_euid == 0 || crate::caps::capable(crate::caps::CAP_KILL) {
+            return true;
+        }
+        match process::ruid_suid_of_pid(target) {
+            Some((ruid, suid)) => my_euid == ruid || my_euid == suid,
+            None => false,
+        }
+    };
+    let (mut delivered, mut existed) = (0usize, 0usize);
+    unsafe {
+        if pid > 0 {
+            let target = pid as usize;
+            let p = process::find_pid(target);
+            if !p.is_null() && (*p).state != process::ProcState::Zombie {
+                existed = 1;
+                if permitted(target) {
+                    if sig == 0 {
+                        delivered = 1;
+                    } else if process::deliver_to_pid(target, sig, -1) {
+                        delivered = 1;
+                    }
+                }
+            }
+        } else if pid == 0 || pid < -1 {
+            // Grupo do chamador (pid 0) ou grupo -pid.
+            let pgid = if pid == 0 { my_pgid } else { (-pid) as usize };
+            let mut p = process::process_list_head();
+            while !p.is_null() {
+                if (*p).pgid == pgid && (*p).state != process::ProcState::Zombie
+                {
+                    existed += 1;
+                    if permitted((*p).pid) {
+                        if sig == 0 {
+                            delivered += 1;
+                        } else {
+                            process::queue_signal(p, sig, -1, cur as i32, 0, 0);
+                            if sig == 18 {
+                                (*p).stopped = false;
+                                (*p).sig_pending &= !((1u64 << 17) | (1u64 << 18));
+                            }
+                            delivered += 1;
+                        }
+                    }
+                }
+                p = (*p).next;
+            }
+        } else {
+            // pid == -1: todos menos o chamador e menos o PID 1 (init).
+            let mut p = process::process_list_head();
+            while !p.is_null() {
+                let ppid = (*p).pid;
+                if ppid != cur && ppid != 1 && (*p).state != process::ProcState::Zombie
+                {
+                    existed += 1;
+                    if permitted(ppid) {
+                        if sig != 0 {
+                            process::queue_signal(p, sig, -1, cur as i32, 0, 0);
+                        }
+                        delivered += 1;
+                    }
+                }
+                p = (*p).next;
+            }
+        }
+    };
+    if delivered > 0 {
+        0
+    } else if existed > 0 {
+        errno(-1) // EPERM: havia alvo vivo, mas sem permissao
+    } else {
+        errno(-3) // ESRCH: nenhum alvo
+    }
+}
+
 pub(crate) fn do_exit(code: usize) -> usize {
     let pid = process::current_pid();
+    // Trava do execve: se o processo morre segurando-a (sinal no meio
+    // do execve), solta-a — senao os proximos execves travariam.
+    execve_arg_release_on_exit(pid);
+    // O PID 1 (init) nunca pode morrer: sem ele nao ha quem reapa os
+    // orfaos nem quem reinicie os servicos (Fase 6 item 28). Igual ao
+    // Linux, que da panic quando o init morre.
+    if pid == 1 {
+        panic!("PID 1 (init) morreu — o sistema nao pode continuar (Fase 6 item 28)");
+    }
+    // Fase 6 item 35: se o processo que morre e o supervisor que
+    // reivindicou o display (xstart), libera a reivindicacao — senao
+    // o proximo X nao conseguiria mapear o fb0.
+    crate::drivers::vesa::fb_clear_on_exit(pid as u32);
     serial_write_str("exit pid=");
     serial_write_num(pid);
     serial_write_str(" code=");
@@ -1503,20 +3142,61 @@ pub(crate) fn do_exit(code: usize) -> usize {
             {
                 *((*pcb).clear_tid as *mut u32) = 0;
             }
-            // Fecha todos os fds do processo morto (libera endpoints de
-            // socket — refcount): sem isso o peer de um pipe nunca via o
-            // EOF e o leitor (ex.: popen) bloqueava para sempre.
-            for i in 0..process::FD_TABLE_SIZE {
-                process::fd_close(i);
-            }
+            // Solta a tabela de FDs (CLONE_FILES): -1 ref; so quando
+            // chega a 0 os fds sao fechados (libera endpoints de socket
+            // — refcount: sem isso o peer de um pipe nunca via o EOF e
+            // o leitor (ex.: popen) bloqueava para sempre). Uma thread
+            // saindo NAO fecha os fds do grupo — as outras threads
+            // continuam usando a mesma tabela. O ponteiro e anulado
+            // p/ o /proc de um zombie nao dereferenciar tabela morta.
+            process::fdtable_release((*pcb).fds);
+            (*pcb).fds = core::ptr::null_mut();
             // Slot ET_DYN: libera a ref deste processo. O fork pode ter
             // compartilhado o slot com o pai — o refcount protege o pai.
             if (*pcb).dyn_base != 0 {
                 crate::compat::linux::elf::dyn_slot_release((*pcb).dyn_base);
                 (*pcb).dyn_base = 0;
             }
+            // Seguranca (Fase 8 item 34): solta os namespaces (o
+            // ultimo processo de um namespace de montagem com /home
+            // desmonta o ext2 de verdade) e o filtro seccomp.
+            crate::namespaces::release_current();
+            (*pcb).seccomp_filter = None;
+            (*pcb).seccomp_mode = 0;
+            // Espaco de endereco (Fase 1 do roadmap): solta a
+            // referencia — em falta de ref (0) o espaco e enfileirado
+            // p/ o reaper destruir no scheduler (item 4; ver
+            // addrspace_release/process::reaper_run). O snapshot do
+            // frame de retorno deixa de valer (o processo morreu).
+            (*pcb).frame_snap_valid = false;
+            let sp = (*pcb).addrspace;
+            crate::addrspace::addrspace_release(sp);
+            (*pcb).addrspace = core::ptr::null_mut();
+            // Órfãos (Fase 2 item 9): pdeathsig nos filhos + re-parent
+            // p/ o subreaper mais próximo (ou ficam com o pai morto e
+            // o reaper de órfãos do scheduler libera o zombie depois).
+            process::reparent_children(pid);
             (*pcb).exit_code = code;
             (*pcb).state = process::ProcState::Zombie;
+            // SIGCHLD p/ o pai (Fase 8 item 23, fix do RERUN2f): o
+            // kernel nunca avisava o pai da morte do filho — um pai
+            // bloqueado em sigsuspend (o xdm, em WaitForChild)
+            // dormia para sempre e o display nunca reiniciava apos
+            // a sessao (o greeter nao voltava; o pai nem morria, so
+            // ficava parado). O waitpid bloqueante (por polling) nao
+            // precisava do sinal, por isso ninguem notou. Sem handler
+            // o sinal e descartado (pending_action descarta CHLD por
+            // padrao); com handler (xdm) ele acorda o sigsuspend e o
+            // pai reapa e reinicia o display. si_code: CLD_EXITED (1)
+            // ou CLD_KILLED (2).
+            let ppid = (*pcb).ppid;
+            if ppid != 0 && ppid != pid {
+                let parent = process::find_pid(ppid);
+                if !parent.is_null() {
+                    let sicode = if (*pcb).exit_sig != 0 { 2 } else { 1 };
+                    process::queue_signal(parent, 17, sicode, pid as i32, 0, 0);
+                }
+            }
         }
         serial_write_str(" found\n");
     } else {
@@ -1547,6 +3227,14 @@ static mut SYSCALL_TICK: u64 = 0;
 pub(crate) fn tick_hook() {
     unsafe {
         SYSCALL_TICK = SYSCALL_TICK.wrapping_add(1);
+        // Preempção (Fase 1 item 3): se o quantum do processo
+        // expirou enquanto ele estava numa syscall (a IRQ0 não pode
+        // preemptar Ring 0), cede a CPU aqui, na entrada da syscall
+        // — antes de qualquer trabalho e sem nenhum lock segurado.
+        // É o que preempta um processo em loop de syscalls (o
+        // tick_hook já cedia a cada 200k syscalls; agora cede a cada
+        // quantum expirado).
+        crate::process::maybe_resched();
         // Flush do fb no contexto da syscall (2026-12-04): o flush
         // periodico do init_thread NAO atualiza o display (o screendump
         // fica no padrao da Fase 4 mesmo com o fb contendo o stipple e
@@ -1598,42 +3286,593 @@ pub extern "C" fn syscall_dispatch(frame: *mut Frame) {
         SYS_FORK => do_fork(frame),
         SYS_EXECVE => do_execve(frame, f.rdi, f.rsi, f.rdx),
         SYS_GETPID => do_getpid(),
-        SYS_SOCKETPAIR => do_socketpair(f.rdi),
+        SYS_SOCKETPAIR => do_socketpair(f.rdi, f.rsi, f.rdx, f.r10),
         SYS_FTRUNCATE => do_ftruncate(f.rdi, f.rsi),
         SYS_DUP => do_dup(f.rdi),
         SYS_DUP2 => do_dup2(f.rdi, f.rsi),
-        SYS_PIPE => do_pipe(f.rdi),
+        SYS_PIPE => do_pipe(f.rdi, 0),
         SYS_LSEEK => do_lseek(f.rdi, f.rsi, f.rdx),
+        SYS_KILL => do_kill(f.rdi as i64, f.rsi),
         _ => errno(-38), // -ENOSYS
     };
     f.rax = result;
+    // Sinais pendentes no retorno p/ Ring 3 (item 9): o iretq do
+    // stub pula p/ o handler. Se a syscall foi exit/execve, o
+    // processo já não é o mesmo (ou é zombie) e o hook é no-op.
+    unsafe {
+        deliver_pending_frame(frame);
+    }
 }
 
 /// Despacho de IRQ do PIC (vetores 0x20..0x2F), chamado por
 /// `irq_common` (syscall_entry.asm) com o frame em rdi. Delega para
 /// `pic::irq_dispatch`, que so marca flags/contadores e faz EOI —
 /// nunca usa serial nem locks (ver pic.rs).
+///
+/// Preempção por timer (Fase 1 item 3 do roadmap): no IRQ0, cobra
+/// o quantum do processo atual (`timer_tick`) e, se expirou,
+/// preempta — mas SÓ se a IRQ interrompeu Ring 3 (CS==0x1B no frame
+/// da CPU, que fica logo acima do `Frame`: RIP@+128, CS@+136, ou
+/// seja, o qword 17 a partir da base do frame). Interrompeu Ring 0
+/// (syscall, kernel): o kernel nunca é preemptado no meio de uma
+/// seção crítica (spin::Mutex) — o pedido fica pendente (NEED_RESCHED)
+/// e o `tick_hook`, na entrada da próxima syscall, atende.
 #[no_mangle]
 pub extern "C" fn irq_dispatch(frame: *mut Frame) {
     let vec = unsafe { (*frame).vector };
     crate::drivers::pic::irq_dispatch(vec);
+    if vec == crate::drivers::pic::IRQ0_VECTOR {
+        unsafe {
+            // CS do contexto interrompido (frame da CPU, +136 bytes).
+            let cs = *(frame as *const usize).add(17);
+            crate::process::timer_tick(cs == 0x1B);
+            if cs == 0x1B {
+                crate::process::maybe_resched();
+                // Sinais pendentes no retorno de IRQ p/ Ring 3
+                // (item 9): o iretq do stub pula p/ o handler.
+                crate::syscall::deliver_pending_frame(frame);
+            }
+        }
+    }
 }
 
 /// Excecoes da CPU sem handler especifico: loga e para (halt).
 /// frame.vector e o numero do vetor (syscall_entry.asm ja empurrou).
+/// Sinais (Fase 1 item 2 do roadmap): entrega real de SIGSEGV.
+pub const SIGSEGV: usize = 11;
+/// Tamanho do frame rt de sinal no stack do usuario: pretcode (8) +
+/// ucontext (848) + siginfo (128).
+const SIGFRAME_SIZE: usize = 984;
+const UCTX_OFF: usize = 8;
+const SIGINFO_OFF: usize = 8 + 848;
+/// Offsets do gregset dentro do ucontext (uc_mcontext em +40, relativo
+/// a base do ucontext — NAO incluir o UCTX_OFF aqui, pois o `uc` ja
+/// aponta p/ sp+8).
+/// REG_RIP=16, REG_RSP=15, REG_EFL=17, REG_ERR=19, REG_TRAPNO=20,
+/// REG_CR2=22 (ordem do gregset x86-64: r8 r9 r10 r11 r12 r13 r14 r15
+/// rdi rsi rbp rbx rdx rax rcx rsp rip eflags csgsfs err trapno
+/// oldmask cr2).
+fn greg_off(reg: usize) -> usize {
+    40 + reg * 8
+}
+
+unsafe fn w64_user(addr: usize, v: usize) {
+    *(addr as *mut usize) = v;
+}
+unsafe fn w32_user(addr: usize, v: u32) {
+    *(addr as *mut u32) = v;
+}
+
+/// Contexto de usuário interrompido, p/ construir o frame rt de um
+/// sinal. É o que o Frame (ISR) e o linux_frame (syscall) carregam,
+/// normalizado: registradores gerais + retorno (rip/cs/rflags/rsp/ss)
+/// + erro/trapno da falta (só p/ #PF).
+struct SigCtx {
+    r8: usize,
+    r9: usize,
+    r10: usize,
+    r11: usize,
+    r12: usize,
+    r13: usize,
+    r14: usize,
+    r15: usize,
+    rdi: usize,
+    rsi: usize,
+    rbp: usize,
+    rbx: usize,
+    rdx: usize,
+    rcx: usize,
+    rax: usize,
+    rip: usize,
+    cs: usize,
+    rflags: usize,
+    rsp: usize,
+    err: usize,
+    trapno: usize,
+}
+
+/// Constrói o frame rt de um sinal no stack do usuário (pretcode +
+/// ucontext + siginfo, 984 bytes) e devolve (rip_handler, rsp_novo,
+/// rdi, rsi, rdx) p/ o chamador redirecionar o retorno. `info` são
+/// os dados do siginfo (si_code/si_pid/si_value/si_addr).
+/// Usa o altstack do processo se o handler tem SA_ONSTACK e houver
+/// altstack válido (e o processo não já estiver nele).
+/// Retorna None se o stack for inválido (o sinal fica pendente).
+/// `old_mask` (saída) = máscara antes da entrega — o rt_sigreturn a
+/// restaura; o chamador bloqueia o sinal (+ sa_mask) no PCB depois.
+unsafe fn build_signal_frame(
+    pcb: *mut crate::process::PCB,
+    sig: usize,
+    info: crate::process::SigInfo,
+    act: crate::process::SigAction,
+    ctx: &SigCtx,
+) -> Option<(usize, usize, usize, usize, usize)> {
+    // Stack: altstack se SA_ONSTACK (0x08000000) e houver altstack
+    // válido e o rsp atual não estiver dentro dele.
+    let on_alt = act.flags & 0x0800_0000 != 0
+        && (*pcb).altstack_base != 0
+        && (*pcb).altstack_flags & 2 == 0
+        && (ctx.rsp < (*pcb).altstack_base
+            || ctx.rsp >= (*pcb).altstack_base.wrapping_add((*pcb).altstack_size));
+    let base_rsp = if on_alt {
+        (*pcb).altstack_base.wrapping_add((*pcb).altstack_size)
+    } else {
+        ctx.rsp
+    };
+    // Frame rt no stack: redzone de 128 bytes abaixo do rsp (System V)
+    // + frame de 984, alinhado a 16.
+    let sp = (base_rsp.wrapping_sub(128).wrapping_sub(SIGFRAME_SIZE)) & !15usize;
+    if !user_range_ok(sp, SIGFRAME_SIZE) {
+        return None;
+    }
+    // pretcode: o restorer (sa_restorer, __restore_rt do musl).
+    let restorer = if act.restorer != 0 { act.restorer } else { 0 };
+    w64_user(sp, restorer);
+    // ucontext (848 bytes): zera tudo e preenche os campos usados.
+    let uc = sp + UCTX_OFF;
+    for i in 0..(848 / 8) {
+        w64_user(uc + i * 8, 0);
+    }
+    // uc_stack (ss_sp@16, ss_flags@24, ss_size@32): o altstack, se usado.
+    if on_alt {
+        w64_user(uc + 16, (*pcb).altstack_base);
+        w64_user(uc + 24, 1); // SS_ONSTACK
+        w64_user(uc + 32, (*pcb).altstack_size);
+    }
+    // gregset: contexto interrompido.
+    let g = |r: usize, v: usize| w64_user(uc + greg_off(r), v);
+    g(0, ctx.r8);
+    g(1, ctx.r9);
+    g(2, ctx.r10);
+    g(3, ctx.r11);
+    g(4, ctx.r12);
+    g(5, ctx.r13);
+    g(6, ctx.r14);
+    g(7, ctx.r15);
+    g(8, ctx.rdi);
+    g(9, ctx.rsi);
+    g(10, ctx.rbp);
+    g(11, ctx.rbx);
+    g(12, ctx.rdx);
+    g(13, ctx.rax);
+    g(14, ctx.rcx);
+    g(15, ctx.rsp);
+    g(16, ctx.rip);
+    g(17, ctx.rflags);
+    g(18, ctx.cs);
+    g(19, ctx.err);
+    g(20, ctx.trapno);
+    // oldmask (g(21)) = máscara ANTES da entrega — o rt_sigreturn a
+    // restaura (o código antigo escrevia 0 aqui e o sigreturn só
+    // limpava o bit do SIGSEGV, o que deixava a máscara errada p/
+    // qualquer outro sinal).
+    g(21, (*pcb).sig_mask as usize);
+    g(22, info.addr);
+    // uc_sigmask (offset 296 no ucontext) = máscara antes da entrega.
+    w64_user(uc + 296, (*pcb).sig_mask as usize);
+    // siginfo (128 bytes): zera e preenche si_signo/si_code/campos.
+    let si = sp + SIGINFO_OFF;
+    for i in 0..(128 / 8) {
+        w64_user(si + i * 8, 0);
+    }
+    w32_user(si, sig as u32);
+    w32_user(si + 4, 0); // si_errno
+    w32_user(si + 8, info.code as u32);
+    if sig == SIGSEGV {
+        w64_user(si + 16, info.addr); // si_addr
+    } else {
+        w32_user(si + 16, info.pid as u32); // si_pid
+        w32_user(si + 20, 0); // si_uid (root)
+        w64_user(si + 24, info.value as usize); // si_status / si_value
+    }
+    // Args do handler: rdi=signo, rsi=siginfo, rdx=ucontext.
+    Some((act.handler, sp, sig, si, uc))
+}
+
+/// Tenta entregar um sinal pendente ao processo `pcb`, no contexto
+/// `ctx`. Se houver handler instalado (e não bloqueado), constrói o
+/// frame rt, limpa o bit pendente, bloqueia o sinal durante o handler
+/// (salvo SA_NODEFER) + sa_mask, e devolve o redirecionamento.
+/// Sem handler, bloqueado ou stack inválido: None (o sinal fica
+/// pendente — p/ bloqueado, a entrega acontece quando desbloquear).
+/// SA_RESETHAND (0x80000000): reseta o handler p/ SIG_DFL após a entrega.
+unsafe fn try_deliver_signal(
+    pcb: *mut crate::process::PCB,
+    sig: usize,
+    ctx: &SigCtx,
+) -> Option<(usize, usize, usize, usize, usize)> {
+    // SIGKILL (9) e SIGSTOP (19) não podem ser capturados — nunca
+    // chegam a um handler (pending_action os trata antes); esta
+    // guarda é defesa em profundidade.
+    if sig == 9 || sig == 19 {
+        return None;
+    }
+    let act = (*pcb).sig_handlers[sig];
+    if act.handler <= 1 {
+        return None; // SIG_DFL (0) ou SIG_IGN (1): sem entrega
+    }
+    // SIGKILL/SIGSTOP não podem ser bloqueados — a máscara é ignorada
+    // p/ eles (o rt_sigprocmask também recusa bloqueá-los).
+    if sig != 9 && sig != 19 && (*pcb).sig_mask & (1u64 << (sig - 1)) != 0 {
+        return None;
+    }
+    let info = (*pcb).sig_info[sig];
+    let redir = build_signal_frame(pcb, sig, info, act, ctx)?;
+    // Limpa o pendente e bloqueia o sinal durante o handler (+ sa_mask),
+    // salvo SA_NODEFER (0x40000000).
+    (*pcb).sig_pending &= !(1u64 << (sig - 1));
+    if act.flags & 0x4000_0000 == 0 {
+        (*pcb).sig_mask |= 1u64 << (sig - 1);
+    }
+    (*pcb).sig_mask |= act.mask;
+    if act.flags & 0x8000_0000 != 0 {
+        // SA_RESETHAND: volta p/ SIG_DFL após a entrega.
+        (*pcb).sig_handlers[sig].handler = 0;
+        (*pcb).sig_handlers[sig].flags = 0;
+        (*pcb).sig_handlers[sig].restorer = 0;
+        (*pcb).sig_handlers[sig].mask = 0;
+    }
+    Some(redir)
+}
+
+/// Ação a tomar p/ um sinal pendente não-bloqueado do processo atual.
+pub enum PendAct {
+    None,
+    Deliver(usize),
+    Die(usize),
+    Stop,
+    Cont,
+}
+
+/// Próxima ação p/ os sinais pendentes do processo atual (Fase 2
+/// item 9). Menor número primeiro (ordem do Linux). SIGKILL/SIGSTOP
+/// não podem ser bloqueados — a máscara é ignorada p/ eles. Sinais
+/// com SIG_IGN são descartados; com ação padrão Ign (CHLD/URG/WINCH),
+/// também. Retorna None se não há nada entregável agora.
+pub unsafe fn pending_action() -> PendAct {
+    let pcb = crate::process::current_pcb_pub();
+    if pcb.is_null() || !(*pcb).is_user {
+        return PendAct::None;
+    }
+    // SIGKILL (9) e SIGSTOP (19) passam por cima da máscara.
+    if (*pcb).sig_pending & (1u64 << 8) != 0 {
+        return PendAct::Die(9);
+    }
+    if (*pcb).sig_pending & (1u64 << 18) != 0 {
+        return PendAct::Stop;
+    }
+    let unblocked = (*pcb).sig_pending & !(*pcb).sig_mask;
+    let mut sig = 1usize;
+    while sig <= 31 {
+        if unblocked & (1u64 << (sig - 1)) != 0 {
+            let act = (*pcb).sig_handlers[sig];
+            if act.handler == 1 {
+                // SIG_IGN: descarta o pendente.
+                (*pcb).sig_pending &= !(1u64 << (sig - 1));
+            } else if act.handler > 1 {
+                return PendAct::Deliver(sig);
+            } else {
+                match crate::process::sig_default_action(sig) {
+                    1 => {
+                        // Ign por padrão (CHLD/URG/WINCH): descarta.
+                        (*pcb).sig_pending &= !(1u64 << (sig - 1));
+                    }
+                    2 => return PendAct::Stop,
+                    3 => return PendAct::Cont,
+                    _ => return PendAct::Die(sig),
+                }
+            }
+        }
+        sig += 1;
+    }
+    PendAct::None
+}
+
+/// Mata o processo atual com um sinal (não retorna): registra
+/// exit_sig (p/ o waitpid devolver status = sinal, WIFSIGNALED) e
+/// sai com código 0 (o status vem do exit_sig, não do código).
+pub unsafe fn die_by_signal(sig: usize) -> ! {
+    let pcb = crate::process::current_pcb_pub();
+    if !pcb.is_null() {
+        (*pcb).exit_sig = sig;
+        serial_write_str("SIGNAL pid=");
+        serial_write_num((*pcb).pid);
+        serial_write_str(" sig=");
+        serial_write_num(sig);
+        serial_write_str("\n");
+    }
+    do_exit(0);
+    loop {
+        core::arch::asm!("cli; hlt", options(nomem, nostack, preserves_flags));
+    }
+}
+
+/// Chamado dentro de loops de espera bloqueante (poll/waitpid/futex/
+/// epoll). Retorna true se o chamador deve abortar a espera com
+/// -EINTR (há um sinal com handler pendente — o hook de retorno da
+/// syscall o entrega). Sinal fatal: morre aqui (não retorna). SIGSTOP:
+/// para o processo e cede a CPU (a espera recomeça ao retomar com
+/// SIGCONT). SIGCONT: retoma. Nada pendente: false.
+pub unsafe fn check_blocked() -> bool {
+    match pending_action() {
+        PendAct::None => false,
+        PendAct::Die(sig) => die_by_signal(sig),
+        PendAct::Deliver(_) => true,
+        PendAct::Stop => {
+            let pcb = crate::process::current_pcb_pub();
+            if !pcb.is_null() {
+                (*pcb).stopped = true;
+            }
+            crate::process::scheduler();
+            false
+        }
+        PendAct::Cont => {
+            let pcb = crate::process::current_pcb_pub();
+            if !pcb.is_null() {
+                (*pcb).stopped = false;
+                (*pcb).sig_pending &= !((1u64 << 17) | (1u64 << 18));
+            }
+            false
+        }
+    }
+}
+
+/// Entrega o próximo sinal pendente no retorno p/ Ring 3 pelo caminho
+/// `syscall` Linux. `ret` = valor de retorno da syscall (rax) — fica
+/// salvo no ucontext (greg rax) p/ o rt_sigreturn restaurar, então o
+/// processo vê o resultado da syscall depois do handler. Redireciona
+/// os globais do stub (linux_user_rip/rsp/rflags + linux_frame) E as
+/// cópias do PCB (o escalonador sincroniza os dois).
+/// Retorna o valor a devolver ao stub (o mesmo `ret`).
+pub unsafe fn deliver_pending_linux(ret: u64) -> u64 {
+    let pcb = crate::process::current_pcb_pub();
+    if pcb.is_null() || !(*pcb).is_user {
+        return ret;
+    }
+    // Processo morto (exit/exit_group acabou de rodar): não entrega.
+    if (*pcb).state == crate::process::ProcState::Zombie {
+        return ret;
+    }
+    loop {
+        match pending_action() {
+            PendAct::None => return ret,
+            PendAct::Die(sig) => die_by_signal(sig),
+            PendAct::Stop => {
+                (*pcb).stopped = true;
+                crate::process::scheduler();
+            }
+            PendAct::Cont => {
+                (*pcb).stopped = false;
+                (*pcb).sig_pending &= !((1u64 << 17) | (1u64 << 18));
+            }
+            PendAct::Deliver(sig) => {
+                // Contexto = linux_frame + linux_user_*; rax = resultado
+                // da syscall (o ucontext o guarda p/ o sigreturn).
+                let f = &crate::compat::linux::star::linux_frame;
+                let ctx = SigCtx {
+                    r15: f[0],
+                    r14: f[1],
+                    r13: f[2],
+                    r12: f[3],
+                    r11: f[4],
+                    r10: f[5],
+                    r9: f[6],
+                    r8: f[7],
+                    rdi: f[8],
+                    rsi: f[9],
+                    rbp: f[10],
+                    rbx: f[11],
+                    rdx: f[12],
+                    rcx: f[13],
+                    rax: ret as usize,
+                    rip: crate::compat::linux::star::linux_user_rip,
+                    cs: 0x2B,
+                    rflags: crate::compat::linux::star::linux_user_rflags,
+                    rsp: linux_user_rsp(),
+                    err: 0,
+                    trapno: 0,
+                };
+                let (rip, rsp, rdi, rsi, rdx) = match try_deliver_signal(pcb, sig, &ctx) {
+                    Some(r) => r,
+                    None => return ret,
+                };
+                // Redireciona o sysret pelo mecanismo do rt_sigreturn
+                // (linux_sigreturn_pending): o stub `syscall` IGNORA
+                // os globais linux_user_rip/rsp/rflags no retorno
+                // normal — ele desempilha o RIP/RFLAGS/RSP salvos na
+                // entrada (syscall_entry.asm, .Lnoexec). So o caminho
+                // linux_sigreturn_pending desvia o sysret. A primeira
+                // versao deste codigo so atualizava os globais e o
+                // handler NUNCA rodava (o sinal ficava pendente para
+                // sempre). Reutilizar o mecanismo do sigreturn aqui e
+                // seguro: o wrapper pula a entrega p/ num==15
+                // (rt_sigreturn) e o execve limpa os pendentes.
+                // linux_frame[14] (rax) = retorno da syscall (o stub
+                // restaura o rax dele no caminho do sigreturn).
+                unsafe {
+                    crate::compat::linux::star::linux_frame[8] = rdi;
+                    crate::compat::linux::star::linux_frame[9] = rsi;
+                    crate::compat::linux::star::linux_frame[12] = rdx;
+                    crate::compat::linux::star::linux_frame[14] = ret as usize;
+                    crate::compat::linux::star::linux_sigreturn_rip = rip;
+                    crate::compat::linux::star::linux_sigreturn_rsp = rsp;
+                    crate::compat::linux::star::linux_sigreturn_rflags =
+                        crate::compat::linux::star::linux_user_rflags;
+                    crate::compat::linux::star::linux_sigreturn_pending = 1;
+                    // Copias do PCB (o escalonador sincroniza os dois).
+                    (*pcb).linux_frame = crate::compat::linux::star::linux_frame;
+                    (*pcb).linux_user_rip = rip;
+                    (*pcb).linux_user_rsp = rsp;
+                }
+                return ret;
+            }
+        }
+    }
+}
+
+/// Entrega o próximo sinal pendente no retorno p/ Ring 3 pelo caminho
+/// nativo (`int 0x80`) ou de IRQ/exceção: o contexto é o Frame (o
+/// redirecionamento é igual ao do SIGSEGV). Usado por
+/// `syscall_dispatch` (saída da syscall nativa) e por `irq_dispatch`
+/// (retorno de IRQ p/ Ring 3).
+pub unsafe fn deliver_pending_frame(frame: *mut Frame) {
+    let pcb = crate::process::current_pcb_pub();
+    if pcb.is_null() || !(*pcb).is_user {
+        return;
+    }
+    if (*pcb).state == crate::process::ProcState::Zombie {
+        return;
+    }
+    loop {
+        match pending_action() {
+            PendAct::None => return,
+            PendAct::Die(sig) => die_by_signal(sig),
+            PendAct::Stop => {
+                (*pcb).stopped = true;
+                crate::process::scheduler();
+            }
+            PendAct::Cont => {
+                (*pcb).stopped = false;
+                (*pcb).sig_pending &= !((1u64 << 17) | (1u64 << 18));
+            }
+            PendAct::Deliver(sig) => {
+                let base = frame as *const usize;
+                let ctx = SigCtx {
+                    r15: (*frame).r15,
+                    r14: (*frame).r14,
+                    r13: (*frame).r13,
+                    r12: (*frame).r12,
+                    r11: (*frame).r11,
+                    r10: (*frame).r10,
+                    r9: (*frame).r9,
+                    r8: (*frame).r8,
+                    rdi: (*frame).rdi,
+                    rsi: (*frame).rsi,
+                    rbp: (*frame).rbp,
+                    rbx: (*frame).rbx,
+                    rdx: (*frame).rdx,
+                    rcx: (*frame).rcx,
+                    rax: (*frame).rax,
+                    rip: *base.add(16),
+                    cs: *base.add(17),
+                    rflags: *base.add(18),
+                    rsp: *base.add(19),
+                    err: 0,
+                    trapno: 0,
+                };
+                let (rip, rsp, rdi, rsi, rdx) = match try_deliver_signal(pcb, sig, &ctx) {
+                    Some(r) => r,
+                    None => return,
+                };
+                (*frame).rdi = rdi;
+                (*frame).rsi = rsi;
+                (*frame).rdx = rdx;
+                let base_mut = frame as *mut usize;
+                *base_mut.add(16) = rip;
+                *base_mut.add(19) = rsp;
+                return;
+            }
+        }
+    }
+}
+
+/// Tenta entregar o SIGSEGV ao processo atual (falha #PF em Ring 3).
+/// Se houver handler instalado (e nao bloqueado), constroi o frame rt
+/// no stack do usuario (pretcode + ucontext + siginfo), redireciona o
+/// Frame/CPU frame p/ o handler e retorna true — o iretq do
+/// isr_common_err pula p/ o handler. Sem handler (ou stack invalida),
+/// retorna false e o chamador mata o processo com 139.
+/// `err` = error code da #PF, `cr2` = endereco da falta.
+unsafe fn try_deliver_sigsegv(frame: *mut Frame, err: usize, cr2: usize) -> bool {
+    let pcb = crate::process::current_pcb_pub();
+    if pcb.is_null() {
+        return false;
+    }
+    let base = frame as *const usize;
+    let ctx = SigCtx {
+        r15: (*frame).r15,
+        r14: (*frame).r14,
+        r13: (*frame).r13,
+        r12: (*frame).r12,
+        r11: (*frame).r11,
+        r10: (*frame).r10,
+        r9: (*frame).r9,
+        r8: (*frame).r8,
+        rdi: (*frame).rdi,
+        rsi: (*frame).rsi,
+        rbp: (*frame).rbp,
+        rbx: (*frame).rbx,
+        rdx: (*frame).rdx,
+        rcx: (*frame).rcx,
+        rax: (*frame).rax,
+        // CPU frame (com error code): [ERR,RIP,CS,RFLAGS,RSP,SS] em base+16.
+        rip: *base.add(17),
+        cs: *base.add(18),
+        rflags: *base.add(19),
+        rsp: *base.add(20),
+        err,
+        trapno: 14, // #PF
+    };
+    // si_code: SEGV_MAPERR (1) se a pagina nao estava presente,
+    // SEGV_ACCERR (2) se era violacao de protecao.
+    let code: i32 = if err & 1 == 0 { 1 } else { 2 };
+    (*pcb).sig_info[SIGSEGV] = crate::process::SigInfo {
+        code,
+        pid: 0,
+        value: 0,
+        addr: cr2,
+    };
+    let (rip, rsp, rdi, rsi, rdx) = match try_deliver_signal(pcb, SIGSEGV, &ctx) {
+        Some(r) => r,
+        None => return false,
+    };
+    (*frame).rdi = rdi;
+    (*frame).rsi = rsi;
+    (*frame).rdx = rdx;
+    let base_mut = frame as *mut usize;
+    *base_mut.add(17) = rip;
+    *base_mut.add(20) = rsp;
+    true
+}
+
 #[no_mangle]
 pub extern "C" fn isr_default(frame: *mut Frame) {
     let vec = unsafe { (*frame).vector };
-    // Watchpoint de hardware (DR0): vec 1 = #DB. Imprime o DR6 (qual
-    // breakpoint disparou) e o RIP — o RIP e a instrucao DEPOIS da
-    // escrita que bateu no watchpoint (o escritor e identificado por
-    // ele via objdump no kernel.elf). Ver process::arm_watchpoint.
-    if vec == 1 {
-        serial_write_str("WATCHPOINT-HIT dr6=0x");
-        crate::serial_write_hex(unsafe { crate::process::debug_status() });
-        serial_write_str(" pid=");
-        serial_write_num(crate::process::current_pid());
-        serial_write_str("\n");
+    // Demand paging: #PF de pagina nao-presente em stack/arena/brk
+    // mapeia a pagina zerada e repete a instrucao, sem dump.
+    // (err bit 0 = 0: nao-presente; protecao segue p/ o dump.)
+    if vec == 14 {
+        let base0 = frame as *const usize;
+        let err0 = unsafe { *base0.add(16) };
+        if err0 & 1 == 0 {
+            let cr2: usize;
+            unsafe {
+                core::arch::asm!("mov {}, cr2", out(reg) cr2, options(nomem, nostack, preserves_flags));
+            }
+            if crate::addrspace::handle_demand_fault(cr2) {
+                return;
+            }
+        }
     }
     serial_write_str("EXC vec=");
     serial_write_num(vec);
@@ -1671,6 +3910,56 @@ pub extern "C" fn isr_default(frame: *mut Frame) {
     crate::serial_write_hex(cs);
     serial_write_str(" rflags=0x");
     crate::serial_write_hex(rflags);
+    // Diagnostico item 22: bytes da instrucao que falhou (Ring 3).
+    // So le se o rip esta na stack de usuario (regiao mapeada de
+    // 8 MB — ler fora dela aqui faultaria de novo). Sem os bytes nao
+    // da p/ saber se o processo pulou p/ dado (lixo) ou se a
+    // instrucao em si e privilegiada.
+    if (cs & 3) == 3 {
+        let stack_lo = crate::addrspace::USER_STACK_VA;
+        let stack_hi = stack_lo + crate::addrspace::USER_STACK_SIZE;
+        if rip >= stack_lo && rip + 16 <= stack_hi {
+            serial_write_str(" bytes@rip:");
+            unsafe {
+                for i in 0..16 {
+                    serial_write_str(" ");
+                    crate::serial_write_hex(*((rip + i) as *const u8) as usize);
+                }
+            }
+            serial_write_str("\n");
+        }
+    }
+    // Transbordo de stack de kernel (item 7 do roadmap): #PF em Ring 0
+    // numa pagina de guarda da arena de stacks (0x18000000, slots de
+    // 12 KB). Sem este banner, a falta pareceria um EXC vec=14 qualquer
+    // e o culpado nao apareceria. O handler roda na stack IST1, entao o
+    // diagnostico sai mesmo com a stack do processo cheia. O halt no fim
+    // (falha em Ring 0) continua valendo — a stack do processo nao e
+    // mais confiavel.
+    if vec == 14 && (cs & 3) == 0 {
+        let cr2: usize;
+        unsafe {
+            core::arch::asm!("mov {}, cr2", out(reg) cr2, options(nomem, nostack, preserves_flags));
+        }
+        if crate::process::is_kstack_guard(cr2) {
+            let slot_base = cr2
+                - (cr2 - crate::process::KERNEL_STACK_ARENA)
+                    % crate::process::KERNEL_STACK_ARENA_SIZE;
+            let top = slot_base + crate::process::KERNEL_STACK_ARENA_SIZE;
+            let owner = crate::process::kstack_owner_pid(top);
+            serial_write_str("\n[KSTACK-OVERFLOW] stack de kernel transbordou na pagina de guarda: cr2=0x");
+            crate::serial_write_hex(cr2);
+            serial_write_str(" slot=0x");
+            crate::serial_write_hex(slot_base);
+            serial_write_str(" dono pid=");
+            serial_write_num(owner);
+            serial_write_str(" atual pid=");
+            serial_write_num(crate::process::current_pid());
+            serial_write_str(" rip=0x");
+            crate::serial_write_hex(rip);
+            serial_write_str("\n");
+        }
+    }
     // Endereco do Frame (rsp do handler = rsp da falha - 128) e o
     // frame da CPU por extenso: sem isso nao da p/ saber se o iretq
     // carregaria lixo (RIP=0/CS=0x8) ou se o `ret` do kernel pulou p/ 0.
@@ -1785,6 +4074,86 @@ pub extern "C" fn isr_default(frame: *mut Frame) {
     }
     // Ultimas trocas do scheduler antes do crash (anel de 64).
     crate::process::sched_trace_dump();
+    // Falha em Ring 3 (CS&3 == 3): o processo de usuario errou (NULL-
+    // deref, stack overflow, acesso a pagina do kernel, instrucao
+    // invalida). Se for #PF e houver handler de SIGSEGV instalado, o
+    // sinal e entregue (o iretq pula p/ o handler) e o processo
+    // decide — o retorno e pelo rt_sigreturn. Sem handler, mata SO
+    // ele (exit 139 = 128+SIGSEGV, como no Linux) e o sistema
+    // continua — o desktop, o shell e os outros processos sobrevivem.
+    // Falha em Ring 0: bug do kernel — para tudo (comportamento
+    // antigo). O diagnostico acima ja foi impresso.
+    if (cs & 3) == 3 {
+        if vec == 14 {
+            let cr2: usize;
+            unsafe {
+                core::arch::asm!("mov {}, cr2", out(reg) cr2, options(nomem, nostack, preserves_flags));
+            }
+            if unsafe { try_deliver_sigsegv(frame, err, cr2) } {
+                serial_write_str("SIGSEGV entregue ao handler pid=");
+                serial_write_num(crate::process::current_pid());
+                serial_write_str(" rip=0x");
+                crate::serial_write_hex(rip);
+                serial_write_str(" addr=0x");
+                crate::serial_write_hex(cr2);
+                serial_write_str("\n");
+                return;
+            }
+        }
+        // Linha unica de resumo (o dump acima tem o detalhe).
+        serial_write_str("SEGFAULT pid=");
+        serial_write_num(crate::process::current_pid());
+        serial_write_str(" name=");
+        unsafe {
+            let pcb = crate::process::current_pcb_pub();
+            if !pcb.is_null() {
+                let n = (*pcb).name;
+                let mut i = 0;
+                while i < 64 && n[i] != 0 {
+                    crate::serial_write_byte(n[i]);
+                    i += 1;
+                }
+            }
+        }
+        serial_write_str(" rip=0x");
+        crate::serial_write_hex(rip);
+        if vec == 14 {
+            let cr2: usize;
+            unsafe {
+                core::arch::asm!("mov {}, cr2", out(reg) cr2, options(nomem, nostack, preserves_flags));
+            }
+            serial_write_str(" addr=0x");
+            crate::serial_write_hex(cr2);
+            // Tipo da falta (bits do error code): P=presente,
+            // W=escrita, U=usuario.
+            serial_write_str(if err & 1 == 0 { " (nao-presente," } else { " (protecao," });
+            serial_write_str(if err & 2 != 0 { " escrita," } else { " leitura," });
+            serial_write_str(if err & 4 != 0 { " usuario)" } else { " supervisor)" });
+        }
+        serial_write_str(" -> morto (139), sistema continua\n");
+        // Diagnostico item 22 (T7, GPF no exit do glibc estatico):
+        // o __run_exit_handlers desmangla o ponteiro do handler com
+        // %fs:0x30 (pointer_guard). Se o FS_BASE estiver errado ou
+        // o guard corrompido, o demangle devolve lixo (o argv) e o
+        // `call *%rax` pula p/ a pilha. Imprime FS_BASE e %fs:0x30.
+        let fsb = crate::compat::linux::star::fs_base();
+        serial_write_str("[TLS] fs_base=0x");
+        crate::serial_write_hex(fsb);
+        if fsb != 0 {
+            let guard = unsafe { *((fsb + 0x30) as *const usize) };
+            serial_write_str(" guard=0x");
+            crate::serial_write_hex(guard);
+            let canary = unsafe { *((fsb + 0x28) as *const usize) };
+            serial_write_str(" canary=0x");
+            crate::serial_write_hex(canary);
+        }
+        serial_write_str("\n");
+        // Ultimas 32 syscalls antes da morte (item 22, T7): diz o que
+        // o processo fez antes de falhar (ex.: arch_prctl SET_FS,
+        // brk, mmap — o ultimo antes do GPF e o suspeito).
+        crate::compat::linux::syscalls::dump_syscall_ring();
+        do_exit(139);
+    }
     loop {
         unsafe {
             core::arch::asm!("cli; hlt", options(nomem, nostack, preserves_flags));

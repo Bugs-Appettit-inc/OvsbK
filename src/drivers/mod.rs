@@ -7,9 +7,13 @@
 //   - virtio_gpu: GPU VirtIO-PCI moderna (scanout + cursor de hardware);
 //   - vesa: framebuffer /dev/fb0 (virtio-gpu ou VBE do Multiboot2).
 
+pub mod ac97; // Fase 4 item 16: som AC97 (Intel 82801AA)
 pub mod pci;
 pub mod pic;
 pub mod pit;
 pub mod ps2_mouse;
 pub mod vesa;
+pub mod virtio_blk; // Fase 3 item 11: disco virtio-blk (transporte legado)
 pub mod virtio_gpu;
+pub mod virtio_net; // Fase 4 item 15: rede virtio-net (transporte legado)
+pub mod xhci; // Fase 5 item 17: USB xHCI (qemu-xhci)
